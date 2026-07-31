@@ -7,6 +7,8 @@ the standard log dir, not inside the user's ``skills/`` data directory.
 from __future__ import annotations
 
 import json
+import os
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -72,7 +74,30 @@ def test_write_run_report_creates_both_files(curator_env):
     assert run_dir.parent == curator._reports_root()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits are not portable to Windows")
+def test_write_run_report_is_private_under_permissive_umask(curator_env):
+    """Curator telemetry can contain prompts/tool calls and must stay owner-only."""
+    curator = curator_env["curator"]
+    previous_umask = os.umask(0o022)
+    try:
+        run_dir = curator._write_run_report(
+            started_at=datetime.now(timezone.utc),
+            elapsed_seconds=1.0,
+            auto_counts={"checked": 1, "marked_stale": 0, "archived": 0, "reactivated": 0},
+            auto_summary="no changes",
+            before_report=[],
+            before_names=set(),
+            after_report=[],
+            llm_meta=_make_llm_meta(),
+        )
+    finally:
+        os.umask(previous_umask)
 
+    assert run_dir is not None
+    assert stat.S_IMODE(curator._reports_root().stat().st_mode) == 0o700
+    assert stat.S_IMODE(run_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE((run_dir / "run.json").stat().st_mode) == 0o600
+    assert stat.S_IMODE((run_dir / "REPORT.md").stat().st_mode) == 0o600
 
 
 
@@ -194,6 +219,8 @@ def test_curator_rewrites_cron_skills_when_skill_consolidated(curator_env_with_c
     # Separate cron_rewrites.json is written for convenience
     cron_file = run_dir / "cron_rewrites.json"
     assert cron_file.exists()
+    if os.name != "nt":
+        assert stat.S_IMODE(cron_file.stat().st_mode) == 0o600
     detail = json.loads(cron_file.read_text())
     assert detail["jobs_updated"] == 1
 
