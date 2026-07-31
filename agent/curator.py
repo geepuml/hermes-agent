@@ -32,7 +32,7 @@ from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set
 
 from hermes_constants import get_hermes_home
 from tools import skill_usage
-from utils import atomic_json_write
+from utils import atomic_json_write, atomic_write_text
 
 logger = logging.getLogger(__name__)
 
@@ -1131,7 +1131,9 @@ def _write_run_report(
     """
     root = _reports_root()
     try:
-        root.mkdir(parents=True, exist_ok=True)
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.name != "nt":
+            root.chmod(0o700)
     except Exception as e:
         logger.debug("Curator report dir create failed: %s", e)
         return None
@@ -1144,7 +1146,9 @@ def _write_run_report(
         suffix += 1
         run_dir = root / f"{stamp}-{suffix}"
     try:
-        run_dir.mkdir(parents=True, exist_ok=False)
+        run_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
+        if os.name != "nt":
+            run_dir.chmod(0o700)
     except Exception as e:
         logger.debug("Curator run dir create failed: %s", e)
         return None
@@ -1277,7 +1281,8 @@ def _write_run_report(
 
     # run.json — machine-readable, full fidelity
     try:
-        (run_dir / "run.json").write_text(
+        atomic_write_text(
+            run_dir / "run.json",
             json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
         )
@@ -1287,7 +1292,7 @@ def _write_run_report(
     # REPORT.md — human-readable
     try:
         md = _render_report_markdown(payload)
-        (run_dir / "REPORT.md").write_text(md, encoding="utf-8")
+        atomic_write_text(run_dir / "REPORT.md", md, encoding="utf-8")
     except Exception as e:
         logger.debug("Curator REPORT.md write failed: %s", e)
 
@@ -1295,7 +1300,8 @@ def _write_run_report(
     # keep run dirs uncluttered for the common no-op case.
     try:
         if int(cron_rewrites.get("jobs_updated", 0)) > 0:
-            (run_dir / "cron_rewrites.json").write_text(
+            atomic_write_text(
+                run_dir / "cron_rewrites.json",
                 json.dumps(cron_rewrites, indent=2, ensure_ascii=False) + "\n",
                 encoding="utf-8",
             )
