@@ -8,17 +8,91 @@ own; methods access the host's attributes (``self._conn``, ``self.db_path``,
 module-level constants live in hermes_state_common.
 """
 
-import logging
+import hashlib
 import json
+import logging
+import math
+import os
+import re
+import sqlite3
+import stat
+import tempfile
 import time
+import uuid
+from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+
+class SessionImportPlan(dict):
+    """Bounded, content-free metadata for one validated import."""
+
+
+_PORTABLE_SESSION_FIELDS = {
+    "id", "source", "user_id", "model", "model_config", "system_prompt",
+    "parent_session_id", "started_at", "ended_at", "end_reason", "input_tokens",
+    "output_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens",
+    "cwd", "git_branch", "git_repo_root", "billing_provider", "billing_base_url",
+    "billing_mode", "estimated_cost_usd", "actual_cost_usd", "cost_status",
+    "cost_source", "pricing_version", "title", "api_call_count", "archived", "messages",
+}
+_PORTABLE_MESSAGE_FIELDS = {
+    "role", "content", "tool_call_id", "tool_calls", "tool_name", "effect_disposition",
+    "timestamp", "token_count", "finish_reason", "reasoning", "reasoning_content",
+    "reasoning_details", "codex_reasoning_items", "codex_message_items",
+    "platform_message_id", "message_id", "observed", "api_content", "display_kind",
+    "display_metadata",
+}
+
+
+def semantic_session_projection(record: Dict[str, Any], template: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Canonical durable projection shared by source and transactional re-export."""
+    shape = template if template is not None else record
+
+    def json_value(value):
+        if isinstance(value, str):
+            try:
+                return json.loads(value)
+            except json.JSONDecodeError:
+                return value
+        return value
+
+    projected = {}
+    for key in (_PORTABLE_SESSION_FIELDS - {"id", "messages"}) & set(shape):
+        value = record.get(key)
+        if key == "model_config":
+            value = json_value(value)
+        elif key == "archived":
+            value = bool(value)
+        projected[key] = value
+    projected["messages"] = []
+    source_messages = shape.get("messages") or []
+    actual_messages = record.get("messages") or []
+    for index, source_message in enumerate(source_messages):
+        actual = actual_messages[index] if index < len(actual_messages) else {}
+        item = {}
+        for key in (_PORTABLE_MESSAGE_FIELDS - {"message_id"}) & set(source_message):
+            value = actual.get(key)
+            if key in {"tool_calls", "display_metadata", "reasoning_details", "codex_reasoning_items", "codex_message_items"}:
+                value = json_value(value)
+                if value in ([], {}):
+                    value = None
+            elif key == "observed":
+                value = bool(value)
+            item[key] = value
+        if "message_id" in source_message and "platform_message_id" not in source_message:
+            item["platform_message_id"] = actual.get("platform_message_id") or actual.get("message_id")
+        projected["messages"].append(item)
+    return projected
+
 
 from agent.skill_commands import SKILL_SCAFFOLD_SQL_LIKE
 from hermes_state_common import (
+    FTS_CJK_STALE_KEY,
     SCHEMA_SQL,
     _PREVIEW_RAW_SELECT,
     _shape_preview,
     _sql_session_last_active,
+    is_safe_session_id,
 )
 
 # Moved methods logged under the "hermes_state" logger before the split;
@@ -373,25 +447,19 @@ class SessionPortabilityMixin:
             item["session_id"] = session_id
         return item
 
-    def import_sessions(self, sessions: List[Dict[str, Any]]) -> Dict[str, Any]:
-        """Import sessions exported by :meth:`export_session` or ``export_all``.
-
-        Existing session IDs are skipped. Imported child sessions keep their
-        parent only when that parent already exists or is included in the same
-        import payload; otherwise the child is detached so partial imports don't
-        fail foreign-key validation. Gateway routing, handoff, rewind, and other
-        live runtime state are intentionally reset: this restores conversation
-        history, not ownership of a live channel or process.
-
-        Activity contract (#76354 review S4): export INCLUDES the live
-        activity fields (``last_activity_at`` / ``last_activity_description``
-        / ``last_activity_provenance``) because they are part of the durable
-        row, but import deliberately RESETS them to NULL. Resurrecting a
-        stale "working ..." label on a machine where no agent is running
-        would fabricate activity the watchdog and session listings act on.
-        This asymmetry is intentional and covered by regression
-        (tests/gateway/test_watchdog_review_76354.py::test_s4_export_includes_activity_import_resets_it).
-        """
+    def plan_session_import(
+        self,
+        sessions: List[Dict[str, Any]],
+        *,
+        on_conflict: str = "skip",
+        missing_parent: str = "detach",
+        _return_normalized: bool = False,
+    ) -> SessionImportPlan:
+        """Validate an import fully and return a bounded, content-free plan."""
+        if on_conflict not in {"error", "skip"}:
+            raise ValueError("on_conflict must be 'error' or 'skip'")
+        if missing_parent not in {"error", "detach"}:
+            raise ValueError("missing_parent must be 'error' or 'detach'")
         if not isinstance(sessions, list):
             raise ValueError("sessions must be a list")
         if len(sessions) > self._IMPORT_MAX_SESSIONS:
@@ -399,316 +467,670 @@ class SessionPortabilityMixin:
                 f"sessions must contain at most {self._IMPORT_MAX_SESSIONS} entries"
             )
 
-        normalized: List[Dict[str, Any]] = []
-        errors: List[Dict[str, Any]] = []
-        seen_ids: set[str] = set()
+        normalized = []
+        errors = []
+        seen_ids = set()
         total_messages = 0
         total_bytes = 0
         session_text_fields = (
-            "source",
-            "user_id",
-            "model",
-            "system_prompt",
-            "end_reason",
-            "cwd",
-            "git_branch",
-            "git_repo_root",
-            "billing_provider",
-            "billing_base_url",
-            "billing_mode",
-            "cost_status",
-            "cost_source",
-            "pricing_version",
-            "title",
+            "source", "user_id", "model", "system_prompt", "end_reason", "cwd",
+            "git_branch", "git_repo_root", "billing_provider", "billing_base_url",
+            "billing_mode", "cost_status", "cost_source", "pricing_version", "title",
         )
         message_text_fields = (
-            "role",
-            "tool_call_id",
-            "tool_name",
-            "effect_disposition",
-            "finish_reason",
-            "reasoning",
-            "reasoning_content",
-            "platform_message_id",
-            "message_id",
+            "role", "tool_call_id", "tool_name", "effect_disposition", "finish_reason",
+            "reasoning", "reasoning_content", "platform_message_id", "message_id",
+            "api_content", "display_kind",
+        )
+        session_float_fields = (
+            "started_at", "ended_at", "estimated_cost_usd", "actual_cost_usd",
+        )
+        session_int_fields = (
+            "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
+            "reasoning_tokens", "api_call_count",
         )
 
         for index, raw in enumerate(sessions):
             if not isinstance(raw, dict):
                 errors.append(self._import_error(index, "", "session must be an object"))
                 continue
-            session_id = str(raw.get("id") or "").strip()
-            if not session_id:
+            session_id = raw.get("id")
+            if session_id is None or session_id == "":
                 errors.append(self._import_error(index, "", "session id is required"))
+                continue
+            if not is_safe_session_id(session_id):
+                errors.append(self._import_error(index, "", "session id has an invalid safe form"))
                 continue
             if session_id in seen_ids:
                 errors.append(self._import_error(index, session_id, "duplicate session id"))
                 continue
-            messages = raw.get("messages") or []
+            seen_ids.add(session_id)
+            messages = raw.get("messages", [])
+            if messages is None:
+                messages = []
             if not isinstance(messages, list):
                 errors.append(self._import_error(index, session_id, "messages must be a list"))
                 continue
             if len(messages) > self._IMPORT_MAX_MESSAGES_PER_SESSION:
-                errors.append(
-                    self._import_error(
-                        index,
-                        session_id,
-                        "messages exceeds the per-session import limit",
-                    )
-                )
+                errors.append(self._import_error(index, session_id, "messages exceeds the per-session import limit"))
                 continue
-            if any(not isinstance(msg, dict) for msg in messages):
-                errors.append(
-                    self._import_error(
-                        index,
-                        session_id,
-                        "messages must contain only objects",
-                    )
-                )
+            if any(not isinstance(message, dict) for message in messages):
+                errors.append(self._import_error(index, session_id, "messages must contain only objects"))
                 continue
-
             try:
-                session_bytes = len(
-                    json.dumps(raw, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                )
+                session_bytes = len(json.dumps(raw, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
             except (TypeError, ValueError):
-                errors.append(
-                    self._import_error(index, session_id, "session must be JSON serializable")
-                )
+                errors.append(self._import_error(index, session_id, "session must be JSON serializable"))
                 continue
             if session_bytes > self._IMPORT_MAX_SESSION_BYTES:
-                errors.append(
-                    self._import_error(index, session_id, "session exceeds the import size limit")
-                )
+                errors.append(self._import_error(index, session_id, "session exceeds the import size limit"))
                 continue
             total_bytes += session_bytes
             if total_bytes > self._IMPORT_MAX_TOTAL_BYTES:
-                errors.append(
-                    self._import_error(index, session_id, "import exceeds the total size limit")
-                )
+                errors.append(self._import_error(index, session_id, "import exceeds the total size limit"))
                 continue
 
             try:
                 clean_session = dict(raw)
-                clean_session["id"] = session_id
-                clean_session["model_config"] = self._import_json_object_or_none(
-                    clean_session.get("model_config"), "model_config"
-                )
-                clean_session["parent_session_id"] = self._import_text_or_none(
-                    clean_session.get("parent_session_id"), "parent_session_id"
-                )
+                clean_session["model_config"] = self._import_json_object_or_none(raw.get("model_config"), "model_config")
+                parent = raw.get("parent_session_id")
+                clean_session["parent_session_id"] = self._import_text_or_none(parent, "parent_session_id")
+                if parent is not None and not is_safe_session_id(parent):
+                    raise ValueError("parent_session_id has an invalid safe form")
                 for field in session_text_fields:
-                    clean_session[field] = self._import_text_or_none(
-                        clean_session.get(field), field
-                    )
-
-                clean_messages: List[Dict[str, Any]] = []
-                for message_index, message in enumerate(messages):
-                    clean_message = dict(message)
-                    role = clean_message.get("role")
-                    if not isinstance(role, str) or not role:
-                        raise ValueError(f"messages[{message_index}].role must be a non-empty string")
-                    for field in message_text_fields:
-                        if field == "role":
-                            continue
-                        clean_message[field] = self._import_text_or_none(
-                            clean_message.get(field), field
+                    clean_session[field] = self._import_text_or_none(raw.get(field), field)
+                for field in session_float_fields:
+                    value = raw.get(field)
+                    if value is None:
+                        clean_session[field] = None
+                        continue
+                    if isinstance(value, bool) or not isinstance(value, (int, float)):
+                        raise ValueError(f"{field} must be a finite number")
+                    try:
+                        converted = float(value)
+                    except OverflowError as exc:
+                        raise ValueError(f"{field} must be a finite number") from exc
+                    if not math.isfinite(converted):
+                        raise ValueError(f"{field} must be a finite number")
+                    clean_session[field] = converted
+                for field in session_int_fields:
+                    value = raw.get(field)
+                    if (
+                        value is not None
+                        and (
+                            isinstance(value, bool)
+                            or not isinstance(value, int)
+                            or not -(2**63) <= value < 2**63
                         )
-                    clean_message["token_count"] = self._import_int_or_none(
-                        clean_message.get("token_count"), "token_count"
-                    )
-                    clean_messages.append(clean_message)
+                    ):
+                        raise ValueError(f"{field} must be a signed 64-bit integer")
+                    clean_session[field] = value
+                archived = raw.get("archived", 0)
+                if not isinstance(archived, (bool, int)) or archived not in (0, 1):
+                    raise ValueError("archived must be a boolean")
+                clean_session["archived"] = bool(archived)
+
+                clean_messages = []
+                for message_index, message in enumerate(messages):
+                    clean = dict(message)
+                    role = clean.get("role")
+                    prefix = f"messages[{message_index}]"
+                    if role not in {"system", "user", "assistant", "tool"}:
+                        raise ValueError(f"{prefix}.role has an invalid value")
+                    content = clean.get("content")
+                    if content is not None and not isinstance(content, (str, list, dict)):
+                        raise ValueError(f"{prefix}.content must be text, structured JSON, or null")
+                    tool_calls = clean.get("tool_calls")
+                    if isinstance(tool_calls, str):
+                        try:
+                            tool_calls = json.loads(tool_calls)
+                        except json.JSONDecodeError as exc:
+                            raise ValueError(f"{prefix}.tool_calls must be valid JSON") from exc
+                    if tool_calls is not None and not isinstance(tool_calls, list):
+                        raise ValueError(f"{prefix}.tool_calls must be a list or null")
+                    clean["tool_calls"] = tool_calls
+                    observed = clean.get("observed", False)
+                    if not isinstance(observed, (bool, int)) or observed not in (0, 1):
+                        raise ValueError(f"{prefix}.observed must be a boolean")
+                    clean["observed"] = bool(observed)
+                    metadata = clean.get("display_metadata")
+                    if isinstance(metadata, str):
+                        try:
+                            metadata = json.loads(metadata)
+                        except json.JSONDecodeError as exc:
+                            raise ValueError(f"{prefix}.display_metadata must be valid JSON") from exc
+                    if metadata is not None and not isinstance(metadata, dict):
+                        raise ValueError(f"{prefix}.display_metadata must be an object or null")
+                    clean["display_metadata"] = metadata
+                    for field in ("reasoning_details", "codex_reasoning_items", "codex_message_items"):
+                        value = clean.get(field)
+                        if isinstance(value, str):
+                            try:
+                                value = json.loads(value)
+                            except json.JSONDecodeError as exc:
+                                raise ValueError(f"{prefix}.{field} must be valid JSON") from exc
+                        expected_types = (list, dict) if field == "reasoning_details" else (list,)
+                        if value is not None and not isinstance(value, expected_types):
+                            raise ValueError(f"{prefix}.{field} has an invalid type")
+                        if role != "assistant" and value not in (None, [], {}):
+                            raise ValueError(f"{prefix}.{field} is only valid for assistant messages")
+                        clean[field] = value
+                    for field in message_text_fields:
+                        if field != "role":
+                            clean[field] = self._import_text_or_none(clean.get(field), f"messages[{message_index}].{field}")
+                    for field in ("timestamp",):
+                        value = clean.get(field)
+                        if value is None:
+                            continue
+                        if isinstance(value, bool) or not isinstance(value, (int, float)):
+                            raise ValueError(
+                                f"messages[{message_index}].{field} must be a finite number"
+                            )
+                        try:
+                            converted = float(value)
+                        except OverflowError as exc:
+                            raise ValueError(
+                                f"messages[{message_index}].{field} must be a finite number"
+                            ) from exc
+                        if not math.isfinite(converted):
+                            raise ValueError(
+                                f"messages[{message_index}].{field} must be a finite number"
+                            )
+                        clean[field] = converted
+                    value = clean.get("token_count")
+                    if (
+                        value is not None
+                        and (
+                            isinstance(value, bool)
+                            or not isinstance(value, int)
+                            or not -(2**63) <= value < 2**63
+                        )
+                    ):
+                        raise ValueError(
+                            f"messages[{message_index}].token_count must be a signed 64-bit integer"
+                        )
+                    clean_messages.append(clean)
             except ValueError as exc:
                 errors.append(self._import_error(index, session_id, str(exc)))
                 continue
 
             total_messages += len(clean_messages)
             if total_messages > self._IMPORT_MAX_TOTAL_MESSAGES:
-                errors.append(
-                    self._import_error(
-                        index,
-                        session_id,
-                        "messages exceeds the total import limit",
+                errors.append(self._import_error(index, session_id, "messages exceeds the total import limit"))
+                continue
+            normalized.append({"index": index, "session": clean_session, "messages": clean_messages, "bytes": session_bytes})
+
+        requested_ids = [item["session"]["id"] for item in normalized]
+        with self._lock:
+            existing_ids = {
+                row[0] for row in self._conn.execute(
+                    f"SELECT id FROM sessions WHERE id IN ({','.join('?' for _ in requested_ids)})",
+                    requested_ids,
+                ).fetchall()
+            } if requested_ids else set()
+        conflicting_ids = [sid for sid in requested_ids if sid in existing_ids]
+        if conflicting_ids and on_conflict == "error":
+            errors.append({"index": requested_ids.index(conflicting_ids[0]), "session_id": conflicting_ids[0], "error": "session id already exists"})
+        skipped_ids = conflicting_ids if on_conflict == "skip" else []
+        imported_ids = [sid for sid in requested_ids if sid not in set(skipped_ids)]
+        imported_set = set(imported_ids)
+
+        parent_attachments = {}
+        detached_ids = []
+        parent_by_child = {}
+        for item in normalized:
+            sid = item["session"]["id"]
+            if sid not in imported_set:
+                continue
+            parent = item["session"].get("parent_session_id")
+            if not parent:
+                continue
+            with self._lock:
+                target_parent_exists = self._conn.execute("SELECT 1 FROM sessions WHERE id = ?", (parent,)).fetchone() is not None
+            if parent in imported_set or target_parent_exists:
+                parent_by_child[sid] = parent
+                parent_attachments[sid] = parent
+            elif missing_parent == "detach":
+                detached_ids.append(sid)
+            else:
+                errors.append({"index": item["index"], "session_id": sid, "error": "missing parent session"})
+
+        def has_cycle(child):
+            seen = {child}
+            current = parent_by_child.get(child)
+            while current:
+                if current in seen:
+                    return True
+                seen.add(current)
+                if current in parent_by_child:
+                    current = parent_by_child[current]
+                    continue
+                with self._lock:
+                    row = self._conn.execute("SELECT parent_session_id FROM sessions WHERE id = ?", (current,)).fetchone()
+                current = row[0] if row else None
+            return False
+
+        for sid in imported_ids:
+            if sid in parent_by_child and has_cycle(sid):
+                errors.append({"index": requested_ids.index(sid), "session_id": sid, "error": "parent cycle detected"})
+                break
+
+        public = {
+            "ok": not errors,
+            "requested_ids": requested_ids,
+            "imported_ids": imported_ids if not errors else [],
+            "skipped_ids": skipped_ids,
+            "conflicting_ids": conflicting_ids,
+            "message_counts": {item["session"]["id"]: len(item["messages"]) for item in normalized},
+            "parent_attachments": parent_attachments,
+            "detached_ids": detached_ids,
+            "total_sessions": len(requested_ids),
+            "total_messages": total_messages,
+            "requested_messages": total_messages,
+            "imported_messages": sum(
+                len(item["messages"])
+                for item in normalized
+                if item["session"]["id"] in imported_set
+            ),
+            "total_bytes": total_bytes,
+            "errors": errors,
+            "on_conflict": on_conflict,
+            "missing_parent": missing_parent,
+        }
+        public_plan = SessionImportPlan(public)
+        if _return_normalized:
+            return public_plan, normalized
+        return public_plan
+
+    def _verify_session_import_postconditions(self, conn, plan):
+        imported_ids = plan["imported_ids"]
+        if imported_ids:
+            stored_ids = {
+                row[0]
+                for row in conn.execute(
+                    f"SELECT id FROM sessions WHERE id IN ({','.join('?' for _ in imported_ids)})",
+                    imported_ids,
+                ).fetchall()
+            }
+            if stored_ids != set(imported_ids):
+                raise sqlite3.IntegrityError("import postcondition: imported ID set differs")
+        for sid in imported_ids:
+            expected = plan["message_counts"][sid]
+            row = conn.execute(
+                "SELECT message_count, tool_call_count, parent_session_id FROM sessions WHERE id = ?", (sid,)
+            ).fetchone()
+            if row is None:
+                raise sqlite3.IntegrityError(f"import postcondition: missing session {sid}")
+            counts = conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN tool_calls IS NOT NULL THEN json_array_length(tool_calls) ELSE 0 END), 0) FROM messages WHERE session_id = ?", (sid,)
+            ).fetchone()
+            if counts[0] != expected or row[0] != expected or row[1] != counts[1]:
+                raise sqlite3.IntegrityError(f"import postcondition: message counters differ for {sid}")
+            if row[2] != plan["parent_attachments"].get(sid):
+                raise sqlite3.IntegrityError(f"import postcondition: parent differs for {sid}")
+            message_rows = conn.execute(
+                "SELECT id, role, content, tool_name, tool_calls FROM messages "
+                "WHERE session_id = ? ORDER BY id",
+                (sid,),
+            ).fetchall()
+            trigram_schema = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts_trigram'"
+            ).fetchone()
+            legacy_fts = bool(
+                trigram_schema
+                and "messages_fts_trigram_src" not in str(trigram_schema[0] or "")
+            )
+            cjk_stale = conn.execute(
+                "SELECT 1 FROM state_meta WHERE key = ?", (FTS_CJK_STALE_KEY,)
+            ).fetchone() is not None
+            index_specs = [("messages_fts", message_rows)]
+            if getattr(self, "_trigram_available", False):
+                index_specs.append(
+                    (
+                        "messages_fts_trigram",
+                        message_rows if legacy_fts else [m for m in message_rows if m[1] != "tool"],
                     )
                 )
-                continue
-            seen_ids.add(session_id)
-            normalized.append(
-                {"index": index, "session": clean_session, "messages": clean_messages}
-            )
+            if getattr(self, "_fts_cjk_available", False) and not cjk_stale:
+                index_specs.append(
+                    ("messages_fts_cjk", [m for m in message_rows if m[1] != "tool"])
+                )
 
-        if errors:
+            for table, applicable in index_specs:
+                expected_mids = {message[0] for message in applicable}
+                actual_mids = {
+                    message[0]
+                    for message in message_rows
+                    if conn.execute(f"SELECT 1 FROM {table}_docsize WHERE id = ?", (message[0],)).fetchone()
+                }
+                if actual_mids != expected_mids:
+                    raise sqlite3.IntegrityError(f"import postcondition: {table} coverage differs for {sid}")
+
+                searchable_values = [
+                    str(value)
+                    for message in applicable
+                    for value in message[2:]
+                    if value not in (None, "")
+                ]
+                candidates: List[str] = []
+                if table == "messages_fts":
+                    candidates = re.findall(r"\w+", " ".join(searchable_values), flags=re.UNICODE)
+                elif table == "messages_fts_trigram":
+                    candidates = [value[index:index + 3] for value in searchable_values for index in range(max(0, len(value) - 2))]
+                else:
+                    candidates = re.findall(r"[\w\u3400-\u9fff]+", " ".join(searchable_values), flags=re.UNICODE)
+                    candidates.extend(
+                        character
+                        for value in searchable_values
+                        for character in value
+                        if "\u3400" <= character <= "\u9fff"
+                    )
+                if searchable_values and candidates:
+                    matched = None
+                    for candidate in candidates[:32]:
+                        query = '"' + candidate.replace('"', '""') + '"'
+                        matched = conn.execute(
+                            f"SELECT 1 FROM {table} JOIN messages m ON m.id = {table}.rowid "
+                            f"WHERE m.session_id = ? AND {table} MATCH ? LIMIT 1",
+                            (sid, query),
+                        ).fetchone()
+                        if matched:
+                            break
+                    if not matched:
+                        raise sqlite3.IntegrityError(
+                            f"import postcondition: {table} MATCH witness failed for {sid}"
+                        )
+        if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
+            raise sqlite3.IntegrityError("import postcondition: foreign key check failed")
+
+    def import_sessions(
+        self,
+        sessions: List[Dict[str, Any]],
+        *,
+        on_conflict: str = "skip",
+        missing_parent: str = "detach",
+        plan: Optional[SessionImportPlan] = None,
+        create_backup: bool = False,
+        backup_dir: Optional[Path] = None,
+    ) -> Dict[str, Any]:
+        """Import portable sessions atomically; legacy defaults remain skip/detach."""
+        execution_plan, normalized = self.plan_session_import(
+            sessions,
+            on_conflict=plan["on_conflict"] if plan is not None else on_conflict,
+            missing_parent=plan["missing_parent"] if plan is not None else missing_parent,
+            _return_normalized=True,
+        )
+        if plan is not None and dict(execution_plan) != dict(plan):
+            raise ValueError("session import plan changed before execution")
+        plan = execution_plan
+        if not plan["ok"]:
             return {
-                "ok": False,
-                "imported": 0,
-                "skipped": 0,
-                "detached": 0,
-                "errors": errors,
+                "ok": False, "imported": 0, "skipped": len(plan["skipped_ids"]),
+                "detached": len(plan["detached_ids"]), "imported_ids": [],
+                "skipped_ids": plan["skipped_ids"], "detached_ids": plan["detached_ids"],
+                "errors": plan["errors"],
             }
+        normalized_by_id = {item["session"]["id"]: item for item in normalized}
+        source_by_id = {item["id"]: item for item in sessions if isinstance(item, dict) and "id" in item}
+
+        backup_holder: Dict[str, Any] = {}
 
         def _do(conn):
-            imported_ids: List[str] = []
-            skipped_ids: List[str] = []
-            parent_updates: List[tuple[str, str]] = []
-            detached = 0
-
-            for item in normalized:
-                raw = item["session"]
-                messages = item["messages"]
-                session_id = str(raw.get("id") or "").strip()
-                exists = conn.execute(
-                    "SELECT 1 FROM sessions WHERE id = ? LIMIT 1",
-                    (session_id,),
-                ).fetchone()
-                if exists:
-                    skipped_ids.append(session_id)
-                    continue
-
-                started_at = self._float_or_none(raw.get("started_at"))
-                if started_at is None:
-                    started_at = time.time()
-                archived = 1 if raw.get("archived") else 0
-                system_prompt_hash = self._store_system_prompt(
-                    conn, raw.get("system_prompt")
-                )
-
+            if create_backup:
+                source_uri = f"file:{Path(self.db_path).absolute()}?mode=ro"
+                source_connection = sqlite3.connect(source_uri, uri=True)
+                try:
+                    backup_holder.update(
+                        self._create_verified_backup_from_connection(source_connection, backup_dir)
+                    )
+                finally:
+                    source_connection.close()
+            imported_ids = []
+            for sid in plan["imported_ids"]:
+                item = normalized_by_id[sid]
+                raw, messages = item["session"], item["messages"]
+                system_prompt_hash = self._store_system_prompt(conn, raw.get("system_prompt"))
                 conn.execute(
                     """INSERT INTO sessions (
-                           id, source, user_id, model, model_config, system_prompt,
-                           system_prompt_hash,
-                           parent_session_id, started_at, ended_at, end_reason,
-                           message_count, tool_call_count, input_tokens, output_tokens,
-                           cache_read_tokens, cache_write_tokens, reasoning_tokens,
-                           cwd, git_branch, git_repo_root,
-                           billing_provider, billing_base_url, billing_mode,
-                           estimated_cost_usd, actual_cost_usd, cost_status, cost_source,
-                           pricing_version, title, api_call_count, archived
-                       )
-                       VALUES (
-                           :id, :source, :user_id, :model, :model_config,
-                           NULL, :system_prompt_hash, NULL, :started_at, :ended_at,
-                           :end_reason, 0, 0, :input_tokens, :output_tokens,
-                           :cache_read_tokens, :cache_write_tokens,
-                           :reasoning_tokens, :cwd, :git_branch, :git_repo_root,
-                           :billing_provider, :billing_base_url, :billing_mode,
-                           :estimated_cost_usd, :actual_cost_usd, :cost_status,
-                           :cost_source, :pricing_version, :title,
-                           :api_call_count, :archived
-                       )""",
+                       id, source, user_id, model, model_config, system_prompt, system_prompt_hash,
+                       parent_session_id, started_at, ended_at, end_reason, message_count,
+                       tool_call_count, input_tokens, output_tokens, cache_read_tokens,
+                       cache_write_tokens, reasoning_tokens, cwd, git_branch, git_repo_root,
+                       billing_provider, billing_base_url, billing_mode, estimated_cost_usd,
+                       actual_cost_usd, cost_status, cost_source, pricing_version, title,
+                       api_call_count, archived)
+                       VALUES (:id, :source, :user_id, :model, :model_config, NULL,
+                       :system_prompt_hash, NULL, :started_at, :ended_at, :end_reason, 0, 0,
+                       :input_tokens, :output_tokens, :cache_read_tokens, :cache_write_tokens,
+                       :reasoning_tokens, :cwd, :git_branch, :git_repo_root, :billing_provider,
+                       :billing_base_url, :billing_mode, :estimated_cost_usd, :actual_cost_usd,
+                       :cost_status, :cost_source, :pricing_version, :title, :api_call_count,
+                       :archived)""",
                     {
-                        "id": session_id,
-                        "source": str(raw.get("source") or "import"),
-                        "user_id": raw.get("user_id"),
-                        "model": raw.get("model"),
-                        "model_config": raw.get("model_config"),
-                        "system_prompt_hash": system_prompt_hash,
-                        "started_at": started_at,
-                        "ended_at": self._float_or_none(raw.get("ended_at")),
-                        "end_reason": raw.get("end_reason"),
-                        "input_tokens": self._int_or_default(raw.get("input_tokens")),
-                        "output_tokens": self._int_or_default(raw.get("output_tokens")),
-                        "cache_read_tokens": self._int_or_default(
-                            raw.get("cache_read_tokens")
-                        ),
-                        "cache_write_tokens": self._int_or_default(
-                            raw.get("cache_write_tokens")
-                        ),
-                        "reasoning_tokens": self._int_or_default(
-                            raw.get("reasoning_tokens")
-                        ),
-                        "cwd": raw.get("cwd"),
-                        "git_branch": raw.get("git_branch"),
-                        "git_repo_root": raw.get("git_repo_root"),
-                        "billing_provider": raw.get("billing_provider"),
-                        "billing_base_url": raw.get("billing_base_url"),
-                        "billing_mode": raw.get("billing_mode"),
-                        "estimated_cost_usd": self._float_or_none(
-                            raw.get("estimated_cost_usd")
-                        ),
-                        "actual_cost_usd": self._float_or_none(
-                            raw.get("actual_cost_usd")
-                        ),
-                        "cost_status": raw.get("cost_status"),
-                        "cost_source": raw.get("cost_source"),
-                        "pricing_version": raw.get("pricing_version"),
-                        "title": raw.get("title"),
-                        "api_call_count": self._int_or_default(raw.get("api_call_count")),
-                        "archived": archived,
+                        "id": sid, "source": raw.get("source") or "import",
+                        "user_id": raw.get("user_id"), "model": raw.get("model"),
+                        "model_config": raw.get("model_config"), "system_prompt_hash": system_prompt_hash,
+                        "started_at": raw.get("started_at") if raw.get("started_at") is not None else time.time(),
+                        "ended_at": raw.get("ended_at"), "end_reason": raw.get("end_reason"),
+                        "input_tokens": raw.get("input_tokens") or 0, "output_tokens": raw.get("output_tokens") or 0,
+                        "cache_read_tokens": raw.get("cache_read_tokens") or 0,
+                        "cache_write_tokens": raw.get("cache_write_tokens") or 0,
+                        "reasoning_tokens": raw.get("reasoning_tokens") or 0, "cwd": raw.get("cwd"),
+                        "git_branch": raw.get("git_branch"), "git_repo_root": raw.get("git_repo_root"),
+                        "billing_provider": raw.get("billing_provider"), "billing_base_url": raw.get("billing_base_url"),
+                        "billing_mode": raw.get("billing_mode"), "estimated_cost_usd": raw.get("estimated_cost_usd"),
+                        "actual_cost_usd": raw.get("actual_cost_usd"), "cost_status": raw.get("cost_status"),
+                        "cost_source": raw.get("cost_source"), "pricing_version": raw.get("pricing_version"),
+                        "title": raw.get("title"), "api_call_count": raw.get("api_call_count") or 0,
+                        "archived": 1 if raw.get("archived") else 0,
                     },
                 )
-
-                sanitized_messages: List[Dict[str, Any]] = []
-                for msg in messages:
-                    clean = dict(msg)
-                    for key in (
-                        "reasoning_details",
-                        "codex_reasoning_items",
-                        "codex_message_items",
-                    ):
+                sanitized = []
+                for message in messages:
+                    clean = dict(message)
+                    for key in ("reasoning_details", "codex_reasoning_items", "codex_message_items"):
                         clean[key] = self._reasoning_json_value(clean.get(key))
-                    sanitized_messages.append(clean)
-
-                total_messages, total_tool_calls = self._insert_message_rows(
-                    conn,
-                    session_id,
-                    sanitized_messages,
-                )
-                conn.execute(
-                    "UPDATE sessions SET message_count = ?, tool_call_count = ? WHERE id = ?",
-                    (total_messages, total_tool_calls, session_id),
-                )
-
-                parent_id = str(raw.get("parent_session_id") or "").strip()
-                if parent_id:
-                    parent_updates.append((session_id, parent_id))
-                imported_ids.append(session_id)
-
-            parent_by_child = dict(parent_updates)
-
-            def _would_create_cycle(session_id: str, parent_id: str) -> bool:
-                seen = {session_id}
-                current = parent_id
-                while current:
-                    if current in seen:
-                        return True
-                    seen.add(current)
-                    if current in parent_by_child:
-                        current = parent_by_child[current]
-                        continue
-                    row = conn.execute(
-                        "SELECT parent_session_id FROM sessions WHERE id = ? LIMIT 1",
-                        (current,),
-                    ).fetchone()
-                    if row is None:
-                        return False
-                    current = row["parent_session_id"]
-                return False
-
-            for session_id, parent_id in parent_updates:
-                parent_exists = conn.execute(
-                    "SELECT 1 FROM sessions WHERE id = ? LIMIT 1",
-                    (parent_id,),
+                    sanitized.append(clean)
+                count, tool_count = self._insert_message_rows(conn, sid, sanitized)
+                conn.execute("UPDATE sessions SET message_count = ?, tool_call_count = ? WHERE id = ?", (count, tool_count, sid))
+                imported_ids.append(sid)
+            for child, parent in plan["parent_attachments"].items():
+                conn.execute("UPDATE sessions SET parent_session_id = ? WHERE id = ?", (parent, child))
+            self._verify_session_import_postconditions(conn, plan)
+            for sid in imported_ids:
+                source = dict(source_by_id[sid])
+                if sid in plan["detached_ids"]:
+                    source["parent_session_id"] = None
+                session_row = conn.execute(
+                    "SELECT s.*, COALESCE(sp.prompt, s.system_prompt) AS _system_prompt_resolved "
+                    "FROM sessions s LEFT JOIN system_prompts sp ON sp.hash = s.system_prompt_hash "
+                    "WHERE s.id = ?",
+                    (sid,),
                 ).fetchone()
-                if parent_exists and not _would_create_cycle(session_id, parent_id):
-                    conn.execute(
-                        "UPDATE sessions SET parent_session_id = ? WHERE id = ?",
-                        (parent_id, session_id),
+                exported = self._session_row_dict(session_row) if session_row else None
+                if exported is not None:
+                    exported_messages = []
+                    for message_row in conn.execute(
+                        "SELECT * FROM messages WHERE session_id = ? AND active = 1 ORDER BY id",
+                        (sid,),
+                    ).fetchall():
+                        message = dict(message_row)
+                        message["content"] = self._decode_content(message.get("content"))
+                        if message.get("tool_calls"):
+                            message["tool_calls"] = json.loads(message["tool_calls"])
+                        if message.get("display_metadata") is not None:
+                            message["display_metadata"] = self._decode_display_metadata(
+                                message["display_metadata"]
+                            )
+                        exported_messages.append(message)
+                    exported["messages"] = exported_messages
+                expected_projection = semantic_session_projection(source)
+                actual_projection = semantic_session_projection(exported, source) if exported else None
+                if expected_projection != actual_projection:
+                    expected_keys = set(expected_projection or {})
+                    actual_keys = set(actual_projection or {})
+                    field = next(
+                        (key for key in sorted(expected_keys | actual_keys)
+                         if (expected_projection or {}).get(key) != (actual_projection or {}).get(key)),
+                        "record",
                     )
-                else:
-                    # Drop only the closing edge. Later entries can still attach
-                    # to this now-root session, preserving the acyclic portion
-                    # of a malformed imported lineage.
-                    parent_by_child.pop(session_id, None)
-                    detached += 1
-
+                    raise sqlite3.IntegrityError(
+                        f"import postcondition: semantic re-export differs for {sid} field {field}"
+                    )
             return {
-                "ok": True,
-                "imported": len(imported_ids),
-                "skipped": len(skipped_ids),
-                "detached": detached,
-                "imported_ids": imported_ids,
-                "skipped_ids": skipped_ids,
+                "ok": True, "imported": len(imported_ids), "skipped": len(plan["skipped_ids"]),
+                "detached": len(plan["detached_ids"]), "imported_ids": imported_ids,
+                "skipped_ids": plan["skipped_ids"], "detached_ids": plan["detached_ids"],
+                "backup": dict(backup_holder) if backup_holder else None,
                 "errors": [],
             }
 
-        return self._execute_write(_do)
+        try:
+            return self._execute_write(_do)
+        except BaseException as exc:
+            if backup_holder:
+                setattr(exc, "backup_info", dict(backup_holder))
+            raise
+
+    def _create_verified_backup_from_connection(
+        self,
+        source: sqlite3.Connection,
+        backup_dir: Optional[Path] = None,
+    ) -> Dict[str, Any]:
+        """Back up *source* into a private, inode-revalidated destination."""
+        db_path = Path(self.db_path)
+        directory = Path(backup_dir) if backup_dir else db_path.parent / "session-backups"
+        directory = directory.expanduser().absolute()
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        parent_fd = os.open(directory.anchor, flags)
+        directory_fd = -1
+        destination_fd = -1
+        name = ""
+        completed = False
+        try:
+            for index, part in enumerate(directory.parts[1:]):
+                try:
+                    next_fd = os.open(part, flags, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    if index != len(directory.parts[1:]) - 1:
+                        raise
+                    os.mkdir(part, 0o700, dir_fd=parent_fd)
+                    next_fd = os.open(part, flags, dir_fd=parent_fd)
+                os.close(parent_fd)
+                parent_fd = next_fd
+            directory_fd = parent_fd
+            parent_fd = -1
+            directory_stat = os.fstat(directory_fd)
+            if directory_stat.st_uid != os.getuid() or directory_stat.st_mode & 0o077:
+                raise OSError("backup directory must be private and owned by the current user")
+
+            stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+            name = f"state-{stamp}-{uuid.uuid4().hex}.db"
+            reserve_flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            destination_fd = os.open(name, reserve_flags, 0o600, dir_fd=directory_fd)
+            reserved_stat = os.fstat(destination_fd)
+            destination = directory / name
+            path_stat = destination.lstat()
+            if (path_stat.st_dev, path_stat.st_ino) != (reserved_stat.st_dev, reserved_stat.st_ino):
+                raise OSError("backup destination identity changed before SQLite open")
+
+            with tempfile.TemporaryDirectory(prefix="hermes-session-backup-") as staging_name:
+                staging_directory = Path(staging_name)
+                os.chmod(staging_directory, 0o700)
+                staging_stat = staging_directory.lstat()
+                if (
+                    not stat.S_ISDIR(staging_stat.st_mode)
+                    or staging_stat.st_uid != os.getuid()
+                    or staging_stat.st_mode & 0o077
+                ):
+                    raise OSError("backup staging directory is not private")
+                staging_path = staging_directory / "backup.db"
+                target = sqlite3.connect(staging_path)
+                try:
+                    source.backup(target)
+                    target.commit()
+                    integrity = target.execute("PRAGMA integrity_check").fetchone()[0]
+                    foreign_keys = [
+                        list(row) for row in target.execute("PRAGMA foreign_key_check").fetchall()
+                    ]
+                    verified_staging_stat = staging_path.lstat()
+                    if (
+                        not stat.S_ISREG(verified_staging_stat.st_mode)
+                        or verified_staging_stat.st_nlink != 1
+                    ):
+                        raise OSError("verified backup staging output is not a unique regular file")
+                finally:
+                    target.close()
+                staging_fd = os.open(
+                    staging_path,
+                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                )
+                try:
+                    staged_stat = os.fstat(staging_fd)
+                    if (
+                        not stat.S_ISREG(staged_stat.st_mode)
+                        or staged_stat.st_nlink != 1
+                        or (staged_stat.st_dev, staged_stat.st_ino)
+                        != (verified_staging_stat.st_dev, verified_staging_stat.st_ino)
+                    ):
+                        raise OSError("backup staging output identity changed after verification")
+                    while True:
+                        chunk = os.read(staging_fd, 1024 * 1024)
+                        if not chunk:
+                            break
+                        view = memoryview(chunk)
+                        while view:
+                            written = os.write(destination_fd, view)
+                            view = view[written:]
+                finally:
+                    os.close(staging_fd)
+
+            final_stat = os.fstat(destination_fd)
+            path_stat = destination.lstat()
+            if (
+                not stat.S_ISREG(final_stat.st_mode)
+                or final_stat.st_nlink != 1
+                or (path_stat.st_dev, path_stat.st_ino) != (final_stat.st_dev, final_stat.st_ino)
+            ):
+                raise OSError("backup destination is not the reserved unique regular file")
+            os.fchmod(destination_fd, 0o600)
+            os.fsync(destination_fd)
+            os.lseek(destination_fd, 0, os.SEEK_SET)
+            digest_hash = hashlib.sha256()
+            while True:
+                chunk = os.read(destination_fd, 1024 * 1024)
+                if not chunk:
+                    break
+                digest_hash.update(chunk)
+            if integrity != "ok" or foreign_keys:
+                raise sqlite3.IntegrityError("backup verification failed")
+            current_directory_stat = os.fstat(directory_fd)
+            if (current_directory_stat.st_dev, current_directory_stat.st_ino) != (
+                directory_stat.st_dev,
+                directory_stat.st_ino,
+            ):
+                raise OSError("backup directory changed during creation")
+            completed = True
+            return {
+                "path": str(destination),
+                "sha256": digest_hash.hexdigest(),
+                "integrity_check": integrity,
+                "foreign_key_check": foreign_keys,
+            }
+        finally:
+            if destination_fd >= 0:
+                os.close(destination_fd)
+            if not completed and directory_fd >= 0 and name:
+                try:
+                    os.unlink(name, dir_fd=directory_fd)
+                except FileNotFoundError:
+                    pass
+            if directory_fd >= 0:
+                os.close(directory_fd)
+            if parent_fd >= 0:
+                os.close(parent_fd)
+
+    def create_verified_backup(self, backup_dir: Optional[Path] = None) -> Dict[str, Any]:
+        """Create and verify a consistent private backup of this database."""
+        with self._lock:
+            return self._create_verified_backup_from_connection(self._conn, backup_dir)

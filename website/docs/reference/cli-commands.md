@@ -1458,6 +1458,7 @@ Subcommands:
 | `list` | List recent sessions. |
 | `browse` | Interactive session picker with search and resume. |
 | `export <output> [--session-id ID]` | Export sessions to JSONL. |
+| `import <input>...` | Restore portable JSONL exports into the native SQLite session store. Validates everything first; conflicts and missing parents fail by default; a verified backup and confirmation are required unless explicitly bypassed. |
 | `delete <session-id>` | Delete one session. |
 | `prune` | Delete sessions matching filters: time bounds `--older-than`/`--newer-than`/`--before`/`--after` (durations like `5h`/`2d`, bare days, or ISO timestamps); attributes `--source`, `--title`, `--model`, `--provider`, `--branch`, `--end-reason`, `--user`, `--chat-id`, `--chat-type`, `--cwd`; numeric bounds `--min/--max-messages`, `--min/--max-tokens`, `--min/--max-cost`, `--min/--max-tool-calls`; plus `--include-archived`, `--dry-run`, `--yes`. Default: older than 90 days. |
 | `archive` | Bulk-archive (soft-hide, no deletion) sessions matching the same filters as `prune`. Requires at least one filter. |
@@ -1468,6 +1469,45 @@ Subcommands:
 | `repair` | Repair a malformed `state.db` schema (e.g. `table messages_fts already exists`) so hidden sessions reappear; a backup is made first. |
 | `recover` | Offline, non-destructive recovery of a damaged `state.db` into a separate clean database. |
 | `retitle-skills` | Regenerate titles for sessions opened with a `/skill`, using what the user actually typed; lists changes unless `--apply` is passed. |
+
+### Native JSONL restore
+
+```bash
+# Validate every file, conflict, parent link, and size bound; writes nothing
+hermes sessions import ./session-exports --dry-run
+
+# Import after confirmation, preserving a verified backup and writing a report
+hermes sessions import ./session-exports --report ./restore-report.json
+```
+
+Inputs may be regular `.jsonl` files or directories whose direct `.jsonl`
+children are read in lexical order. Symlinks, aliases, duplicate/non-regular
+paths, malformed or empty JSONL, duplicate or unsafe session IDs, and invalid
+field types are rejected before backup or mutation. Existing IDs fail the
+whole preflight by default (`--on-conflict skip` is explicit), and absent
+parents fail unless `--detach-missing-parents` is supplied. `--dry-run` never
+backs up or writes. Real imports prompt unless `--yes` is passed and create a
+consistent, integrity-checked SQLite backup unless the explicitly unsafe
+`--no-backup` option is used. Reports are content-free and never overwrite an
+existing path.
+
+Import restores durable conversation history, not a running process or channel
+binding. Original session IDs, supported session/message fields, system
+prompts, and valid parent links are restored; SQLite message row IDs and both
+FTS indexes are regenerated. Runtime activity, gateway routing, handoff,
+rewind, leases, and process ownership remain reset intentionally. Before
+success is reported Hermes verifies message counts, parent links, FTS coverage
+and search, foreign keys, database integrity, and semantic re-export. A failed
+postcondition rolls back the import transaction; a post-commit failure leaves
+the pre-import backup in place and never replaces the active database
+automatically.
+
+Native import is **not archive verification**. Verify an archive's encryption,
+manifest, checksums, and physical evidence before using its JSONL as a restore
+source. To recover after a later problem, stop Hermes writers, retain the
+failed database, independently verify the backup path and SHA-256 recorded in
+the report, and use the existing offline recovery/install procedure rather
+than expecting import to auto-restore it.
 
 ## `hermes insights`
 
