@@ -12210,6 +12210,37 @@ def main():
         help="md/qmd only: overwrite an existing export file",
     )
 
+    sessions_import = sessions_subparsers.add_parser(
+        "import", help="Restore portable JSONL exports into the native session store"
+    )
+    sessions_import.add_argument(
+        "inputs", nargs="+", type=Path,
+        help="Regular .jsonl file(s), or directories of direct .jsonl children",
+    )
+    sessions_import.add_argument(
+        "--dry-run", action="store_true",
+        help="Validate and show the exact import plan without backup or writes",
+    )
+    sessions_import.add_argument(
+        "--on-conflict", choices=["error", "skip"], default="error",
+        help="Existing session-ID policy (default: error)",
+    )
+    sessions_import.add_argument(
+        "--detach-missing-parents", action="store_true",
+        help="Explicitly detach children whose parent is absent (default: error)",
+    )
+    sessions_import.add_argument(
+        "--no-backup", action="store_true",
+        help="UNSAFE: import without creating a verified SQLite backup",
+    )
+    sessions_import.add_argument(
+        "--report", type=Path,
+        help="Atomically create a non-secret JSON report (never overwrites)",
+    )
+    sessions_import.add_argument(
+        "--yes", "-y", action="store_true", help="Skip interactive confirmation",
+    )
+
     sessions_delete = sessions_subparsers.add_parser(
         "delete", help="Delete a specific session"
     )

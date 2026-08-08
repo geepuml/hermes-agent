@@ -34,6 +34,17 @@ _PREVIEW_SCAFFOLD_WINDOW = 400
 _PREVIEW_MAX_CHARS = 60
 
 
+def is_safe_session_id(value: Any, *, max_length: int = 256) -> bool:
+    """Canonical filesystem-safe session-ID policy for creation and import."""
+    if not isinstance(value, str) or not value or len(value) > max_length:
+        return False
+    if any(character in value for character in ("\r", "\n", "\x00", "/", "\\")):
+        return False
+    if ".." in value:
+        return False
+    return not (len(value) >= 2 and value[0].isalpha() and value[1] == ":")
+
+
 def escape_like(text: str) -> str:
     """Escape SQL LIKE wildcards so operator/session-derived text matches
     literally.  Pair with ``ESCAPE '\\'`` in the clause.

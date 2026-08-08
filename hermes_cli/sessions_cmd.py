@@ -224,6 +224,150 @@ def cmd_sessions(args, sessions_parser=None):
         print("  Do not install it. Review the JSON report for partial data or errors.")
         return 1
 
+    if action == "import":
+        import sqlite3 as _sqlite3
+
+        from hermes_cli.session_import import (
+            SessionImportInputError,
+            load_session_jsonl,
+            write_import_report,
+        )
+
+        report_path = getattr(args, "report", None)
+        if report_path is not None and os.path.lexists(Path(report_path).expanduser()):
+            print(f"Error: refusing to overwrite existing report: {report_path}")
+            return 2
+        try:
+            records, sources = load_session_jsonl(args.inputs)
+        except (SessionImportInputError, OSError) as exc:
+            print(f"Error: session import input rejected: {exc}")
+            return 2
+        db = None
+        try:
+            from hermes_state import SessionDB
+
+            db = SessionDB()
+            missing_parent = "detach" if getattr(args, "detach_missing_parents", False) else "error"
+            plan = db.plan_session_import(
+                records,
+                on_conflict=getattr(args, "on_conflict", "error"),
+                missing_parent=missing_parent,
+            )
+        except (ValueError, OverflowError, OSError, _sqlite3.Error) as exc:
+            if db is not None:
+                db.close()
+            print(f"Error: session import preflight failed: {exc}")
+            return 2
+
+        summary = (
+            f"{plan['total_sessions']} requested, {len(plan['imported_ids'])} to import, "
+            f"{len(plan['skipped_ids'])} to skip, {plan['imported_messages']} messages to import"
+        )
+        if not plan["ok"]:
+            print(f"Error: session import preflight rejected ({summary}).")
+            for error in plan["errors"]:
+                location = f"record {error.get('index', 0) + 1}"
+                if error.get("session_id"):
+                    location += f" ({error['session_id']})"
+                print(f"  {location}: {error['error']}")
+            db.close()
+            return 2
+        if getattr(args, "dry_run", False):
+            dry_run_report = {
+                "ok": True,
+                "dry_run": True,
+                "sources": sources,
+                "requested_ids": plan["requested_ids"],
+                "imported_ids": plan["imported_ids"],
+                "skipped_ids": plan["skipped_ids"],
+                "conflicting_ids": plan["conflicting_ids"],
+                "parent_attachments": plan["parent_attachments"],
+                "detached_ids": plan["detached_ids"],
+                "requested_messages": plan["requested_messages"],
+                "imported_messages": plan["imported_messages"],
+                "total_bytes": plan["total_bytes"],
+                "backup": None,
+            }
+            print(f"Dry run: {summary}.")
+            print(_json.dumps(dry_run_report, indent=2, sort_keys=True))
+            if report_path is not None:
+                try:
+                    written = write_import_report(report_path, dry_run_report)
+                except (FileExistsError, OSError) as exc:
+                    print(f"Error: could not write dry-run report: {exc}")
+                    db.close()
+                    return 1
+                print(f"Dry-run report: {written}")
+            print("No backup or database writes were performed.")
+            db.close()
+            return 0
+        if not plan["imported_ids"]:
+            print(f"Nothing to import ({summary}).")
+            db.close()
+            return 0
+        if not getattr(args, "yes", False) and not _confirm_prompt(
+            f"Import {len(plan['imported_ids'])} session(s) and {plan['imported_messages']} messages? [y/N] "
+        ):
+            print("Cancelled; no backup or database writes were performed.")
+            db.close()
+            return 1
+
+        backup = None
+        try:
+            result = db.import_sessions(
+                records,
+                plan=plan,
+                create_backup=not getattr(args, "no_backup", False),
+            )
+            backup = result.get("backup")
+            if backup:
+                print(f"Backup: {backup['path']}")
+            if not result["ok"]:
+                raise RuntimeError("validated import plan was rejected during execution")
+            integrity = db._conn.execute("PRAGMA integrity_check").fetchone()[0]
+            foreign_keys = [list(row) for row in db._conn.execute("PRAGMA foreign_key_check").fetchall()]
+            if integrity != "ok" or foreign_keys:
+                raise _sqlite3.IntegrityError("post-commit database verification failed")
+        except (RuntimeError, ValueError, OverflowError, OSError, _sqlite3.Error) as exc:
+            backup = getattr(exc, "backup_info", None) or backup
+            print(f"Error: session import failed: {exc}")
+            if backup:
+                print(f"The verified pre-import backup is preserved at: {backup['path']}")
+            print("The active database was not replaced automatically.")
+            db.close()
+            return 1
+
+        report = {
+            "ok": True,
+            "sources": sources,
+            "requested_ids": plan["requested_ids"],
+            "imported_ids": result["imported_ids"],
+            "skipped_ids": result["skipped_ids"],
+            "detached_ids": result["detached_ids"],
+            "total_sessions": plan["total_sessions"],
+            "requested_messages": plan["requested_messages"],
+            "imported_messages": plan["imported_messages"],
+            "total_bytes": plan["total_bytes"],
+            "backup": backup,
+            "integrity_check": integrity,
+            "foreign_key_check": foreign_keys,
+            "semantic_reexport_verified": True,
+        }
+        if report_path is not None:
+            try:
+                written = write_import_report(report_path, report)
+            except (FileExistsError, OSError) as exc:
+                print(f"Error: imported successfully but could not write report: {exc}")
+                db.close()
+                return 1
+            print(f"Import report: {written}")
+        print(
+            f"Imported {result['imported']} session(s) and {plan['imported_messages']} messages; "
+            "integrity, foreign keys, FTS, and semantic re-export verified."
+        )
+        db.close()
+        return 0
+
     try:
         from hermes_state import SessionDB
 
