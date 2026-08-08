@@ -1926,7 +1926,7 @@ class AIAgent:
             self._drop_trailing_empty_response_scaffolding(messages)
             self._session_messages = messages
             self._save_session_log(messages)
-            if self._flush_messages_to_session_db(messages, conversation_history) is False:
+            if self._flush_messages_to_session_db(messages, conversation_history) is not True:
                 return False
             # Drain async token-accounting deltas at every persist point (turn
             # finalize + error exits) so a crash after this line loses at most

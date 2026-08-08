@@ -20,6 +20,7 @@ def test_record_creates_private_index_under_permissive_umask(tmp_path, monkeypat
     _record_under_permissive_umask("chat-1", 42, "private preview")
 
     assert rich_sent_store.lookup("chat-1", 42) == "private preview"
+    assert stat.S_IMODE(store_path.parent.stat().st_mode) == 0o700
     assert stat.S_IMODE(store_path.stat().st_mode) == 0o600
 
 

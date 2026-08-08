@@ -877,14 +877,9 @@ class SessionPortabilityMixin:
 
         def _do(conn):
             if create_backup:
-                source_uri = f"file:{Path(self.db_path).absolute()}?mode=ro"
-                source_connection = sqlite3.connect(source_uri, uri=True)
-                try:
-                    backup_holder.update(
-                        self._create_verified_backup_from_connection(source_connection, backup_dir)
-                    )
-                finally:
-                    source_connection.close()
+                backup_holder.update(
+                    self._create_verified_backup_from_connection(conn, backup_dir)
+                )
             imported_ids = []
             for sid in plan["imported_ids"]:
                 item = normalized_by_id[sid]
@@ -1006,6 +1001,8 @@ class SessionPortabilityMixin:
         directory_fd = -1
         destination_fd = -1
         name = ""
+        temporary_name = ""
+        published = False
         completed = False
         try:
             for index, part in enumerate(directory.parts[1:]):
@@ -1015,6 +1012,7 @@ class SessionPortabilityMixin:
                     if index != len(directory.parts[1:]) - 1:
                         raise
                     os.mkdir(part, 0o700, dir_fd=parent_fd)
+                    os.fsync(parent_fd)
                     next_fd = os.open(part, flags, dir_fd=parent_fd)
                 os.close(parent_fd)
                 parent_fd = next_fd
@@ -1026,11 +1024,13 @@ class SessionPortabilityMixin:
 
             stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
             name = f"state-{stamp}-{uuid.uuid4().hex}.db"
+            temporary_name = f".{name}.tmp-{uuid.uuid4().hex}"
             reserve_flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-            destination_fd = os.open(name, reserve_flags, 0o600, dir_fd=directory_fd)
+            destination_fd = os.open(temporary_name, reserve_flags, 0o600, dir_fd=directory_fd)
             reserved_stat = os.fstat(destination_fd)
             destination = directory / name
-            path_stat = destination.lstat()
+            temporary = directory / temporary_name
+            path_stat = temporary.lstat()
             if (path_stat.st_dev, path_stat.st_ino) != (reserved_stat.st_dev, reserved_stat.st_ino):
                 raise OSError("backup destination identity changed before SQLite open")
 
@@ -1045,10 +1045,13 @@ class SessionPortabilityMixin:
                 ):
                     raise OSError("backup staging directory is not private")
                 staging_path = staging_directory / "backup.db"
+                serialized = source.serialize()
+                with open(staging_path, "xb") as staging_file:
+                    staging_file.write(serialized)
+                    staging_file.flush()
+                    os.fsync(staging_file.fileno())
                 target = sqlite3.connect(staging_path)
                 try:
-                    source.backup(target)
-                    target.commit()
                     integrity = target.execute("PRAGMA integrity_check").fetchone()[0]
                     foreign_keys = [
                         list(row) for row in target.execute("PRAGMA foreign_key_check").fetchall()
@@ -1086,7 +1089,7 @@ class SessionPortabilityMixin:
                     os.close(staging_fd)
 
             final_stat = os.fstat(destination_fd)
-            path_stat = destination.lstat()
+            path_stat = temporary.lstat()
             if (
                 not stat.S_ISREG(final_stat.st_mode)
                 or final_stat.st_nlink != 1
@@ -1110,6 +1113,22 @@ class SessionPortabilityMixin:
                 directory_stat.st_ino,
             ):
                 raise OSError("backup directory changed during creation")
+            os.rename(
+                temporary_name,
+                name,
+                src_dir_fd=directory_fd,
+                dst_dir_fd=directory_fd,
+            )
+            published = True
+            published_stat = destination.lstat()
+            if (
+                not stat.S_ISREG(published_stat.st_mode)
+                or published_stat.st_nlink != 1
+                or (published_stat.st_dev, published_stat.st_ino)
+                != (final_stat.st_dev, final_stat.st_ino)
+            ):
+                raise OSError("published backup identity changed")
+            os.fsync(directory_fd)
             completed = True
             return {
                 "path": str(destination),
@@ -1120,9 +1139,12 @@ class SessionPortabilityMixin:
         finally:
             if destination_fd >= 0:
                 os.close(destination_fd)
-            if not completed and directory_fd >= 0 and name:
+            if not completed and directory_fd >= 0:
                 try:
-                    os.unlink(name, dir_fd=directory_fd)
+                    cleanup_name = name if published else temporary_name
+                    if cleanup_name:
+                        os.unlink(cleanup_name, dir_fd=directory_fd)
+                        os.fsync(directory_fd)
                 except FileNotFoundError:
                     pass
             if directory_fd >= 0:

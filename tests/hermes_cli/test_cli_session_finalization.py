@@ -20,6 +20,20 @@ def test_agent_persistence_reports_sqlite_flush_failure():
     ) is False
 
 
+def test_agent_persistence_requires_explicit_sqlite_success():
+    agent = AIAgent.__new__(AIAgent)
+    agent._session_persist_lock = None
+    agent._session_messages = None
+    agent._session_db = None
+    agent._drop_trailing_empty_response_scaffolding = lambda _messages: None
+    agent._save_session_log = lambda _messages: None
+    agent._flush_messages_to_session_db = lambda _messages, _history: None
+
+    assert agent._persist_session(
+        [{"role": "user", "content": "not proven durable"}], []
+    ) is False
+
+
 def test_cli_close_reports_agent_persistence_failure():
     agent = type(
         "Agent",
@@ -56,7 +70,7 @@ def test_failed_final_persistence_leaves_session_row_open(tmp_path, capsys):
             _discard_session_if_empty=lambda value: discarded.append(value),
         )
 
-        cli_mod._finalize_owned_cli_session_row(cli)
+        assert cli_mod._finalize_owned_cli_session_row(cli) is False
 
         row = db.get_session(session_id)
         assert row["ended_at"] is None
@@ -154,6 +168,7 @@ def test_interactive_teardown_keeps_row_open_on_real_batch_failure(
         cli._resumed = False
         cli._agent_running = False
         cli._delete_session_on_exit = False
+        cli._pending_relaunch = ["update"]
 
         released = []
         monkeypatch.setattr(cli, "_claim_active_session", lambda _surface: True)
@@ -165,6 +180,11 @@ def test_interactive_teardown_keeps_row_open_on_real_batch_failure(
         monkeypatch.setattr(cli, "_pet_start_anim", lambda: None)
         monkeypatch.setattr(cli, "_pet_stop_anim", lambda: None)
         monkeypatch.setattr(cli_mod, "_run_cleanup", lambda **_kwargs: None)
+        relaunched = []
+        monkeypatch.setattr(
+            "hermes_cli.relaunch.relaunch",
+            lambda *args, **kwargs: relaunched.append((args, kwargs)),
+        )
         monkeypatch.setattr(cli_mod, "_mark_tui_input_modes_active", lambda: None)
         monkeypatch.setattr(cli_mod, "_apply_bracketed_paste_timeout_patch", lambda: None)
         # Keep the interactive harness process-local: the macOS stdin probe can
@@ -193,6 +213,7 @@ def test_interactive_teardown_keeps_row_open_on_real_batch_failure(
         assert row["end_reason"] is None
         assert db.get_messages(session_id) == []
         assert released == [session_id]
+        assert relaunched == []
         assert "left open" in capsys.readouterr().err
     finally:
         db.close()

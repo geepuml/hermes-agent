@@ -1347,39 +1347,39 @@ def _notify_single_query_session_finalize(cli, *, reason: str = "shutdown") -> N
         _single_query_finalize_attempted_session_ids.add(session_id)
 
 
-def _finalize_owned_cli_session_row(cli) -> None:
-    """Persist and end the SQLite row owned by a terminating CLI surface."""
+def _finalize_owned_cli_session_row(cli) -> bool:
+    """Persist and end an owned SQLite row only after explicit durability."""
     agent = getattr(cli, "agent", None)
     session_id = getattr(agent, "session_id", None) or getattr(cli, "session_id", None)
     session_db = getattr(cli, "_session_db", None)
     if not session_db or not session_id:
-        return
+        return True
 
     persist = getattr(cli, "_persist_active_session_before_close", None)
-    if callable(persist):
-        try:
-            persisted = persist()
-        except (Exception, KeyboardInterrupt) as exc:
-            warning = (
-                "Warning: final transcript persistence failed; session row was left open "
-                "for audited recovery."
-            )
-            logger.warning("Could not persist CLI session before close: %s", exc)
-            print(warning, file=sys.stderr)
-            return
-        if persisted is False:
-            warning = (
-                "Warning: final transcript persistence failed; session row was left open "
-                "for audited recovery."
-            )
-            logger.warning("CLI session persistence reported failure before close")
-            print(warning, file=sys.stderr)
-            return
+    try:
+        persisted = persist() if callable(persist) else False
+    except (Exception, KeyboardInterrupt) as exc:
+        warning = (
+            "Warning: final transcript persistence failed; session row was left open "
+            "for audited recovery."
+        )
+        logger.warning("Could not persist CLI session before close: %s", exc)
+        print(warning, file=sys.stderr)
+        return False
+    if persisted is not True:
+        warning = (
+            "Warning: final transcript persistence failed; session row was left open "
+            "for audited recovery."
+        )
+        logger.warning("CLI session persistence did not report explicit success before close")
+        print(warning, file=sys.stderr)
+        return False
 
     try:
         session_db.end_session(session_id, "cli_close")
     except (Exception, KeyboardInterrupt) as exc:
         logger.debug("Could not close CLI session in DB: %s", exc)
+        return False
 
     if not getattr(cli, "_delete_session_on_exit", False):
         discard_empty = getattr(cli, "_discard_session_if_empty", None)
@@ -1388,13 +1388,14 @@ def _finalize_owned_cli_session_row(cli) -> None:
                 discard_empty(session_id)
             except (Exception, KeyboardInterrupt) as exc:
                 logger.debug("Could not prune empty CLI session: %s", exc)
+    return True
 
 
 def _finalize_single_query(cli) -> None:
     """Close one-shot CLI resources before releasing the active session lease."""
     try:
-        _finalize_owned_cli_session_row(cli)
-        _notify_single_query_session_finalize(cli)
+        if _finalize_owned_cli_session_row(cli):
+            _notify_single_query_session_finalize(cli)
         _run_cleanup(notify_session_finalize=False)
     finally:
         cli._release_active_session()
@@ -17854,6 +17855,7 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
                 _aio_probe.set_event_loop_policy(_SelectEventLoopPolicy())
 
         # Run the application with patch_stdout for proper output handling
+        session_finalized = False
         try:
             with patch_stdout():
                 # Set the custom handler on prompt_toolkit's event loop
@@ -17937,7 +17939,7 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
             # Persist and close the owned row through the same fail-closed path
             # used by one-shot CLI finalization. This must happen before the
             # active-session lease is released by the outer teardown.
-            _finalize_owned_cli_session_row(self)
+            session_finalized = _finalize_owned_cli_session_row(self)
 
             # /exit --delete: also remove the current session's transcripts
             # and SQLite history. Ported from google-gemini/gemini-cli#19332.
@@ -17983,7 +17985,7 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
         # terminal modes — rather than from the background process_loop
         # thread (which would skip terminal cleanup on POSIX and only exit
         # the worker thread on Windows).
-        if getattr(self, '_pending_relaunch', None):
+        if session_finalized and getattr(self, '_pending_relaunch', None):
             from hermes_cli.relaunch import relaunch
             relaunch(self._pending_relaunch, preserve_inherited=False)
 

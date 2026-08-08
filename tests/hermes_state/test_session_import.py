@@ -1,6 +1,8 @@
 """Native session import planning, policy, and transactional verification."""
 
+import os
 import sqlite3
+import stat
 
 import pytest
 
@@ -139,6 +141,60 @@ def test_numeric_values_fail_preflight_before_backup(db, tmp_path):
     huge_timestamp["messages"][0]["timestamp"] = 10**1000
     assert db.plan_session_import([huge_timestamp])["ok"] is False
     assert not (tmp_path / "session-backups").exists()
+
+
+def test_import_backup_uses_the_transaction_connection(db, monkeypatch, tmp_path):
+    observed = []
+
+    def capture(source, _backup_dir=None):
+        observed.append(source is db._conn)
+        return {
+            "path": str(tmp_path / "captured.db"),
+            "sha256": "0" * 64,
+            "integrity_check": "ok",
+            "foreign_key_check": [],
+        }
+
+    monkeypatch.setattr(db, "_create_verified_backup_from_connection", capture)
+    result = db.import_sessions(
+        [record("inode-bound-backup")],
+        on_conflict="error",
+        create_backup=True,
+    )
+
+    assert result["ok"] is True
+    assert observed == [True]
+
+
+def test_backup_has_no_public_name_until_copy_completes(db, monkeypatch, tmp_path):
+    backup_dir = tmp_path / "backups"
+    public_names_seen = []
+
+    def interrupt_copy(_fd, _data):
+        public_names_seen.extend(path.name for path in backup_dir.glob("state-*.db"))
+        raise RuntimeError("simulated interrupted backup copy")
+
+    monkeypatch.setattr(os, "write", interrupt_copy)
+    with pytest.raises(RuntimeError, match="simulated interrupted"):
+        db.create_verified_backup(backup_dir)
+
+    assert public_names_seen == []
+    assert list(backup_dir.iterdir()) == []
+
+
+def test_backup_fsyncs_file_and_containing_directory(db, monkeypatch, tmp_path):
+    synced_modes = []
+    real_fsync = os.fsync
+
+    def track_fsync(fd):
+        synced_modes.append(os.fstat(fd).st_mode)
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", track_fsync)
+    db.create_verified_backup(tmp_path / "backups")
+
+    assert any(stat.S_ISREG(mode) for mode in synced_modes)
+    assert any(stat.S_ISDIR(mode) for mode in synced_modes)
 
 
 def test_plan_separates_requested_and_imported_message_totals(db):

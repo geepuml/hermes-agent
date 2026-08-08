@@ -43,7 +43,21 @@ def record(chat_id, message_id, text: Optional[str]) -> None:
         return
     path = _store_path()
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        directory = os.path.dirname(path)
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        directory_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        directory_fd = os.open(directory, directory_flags)
+        try:
+            directory_stat = os.fstat(directory_fd)
+            if directory_stat.st_uid != os.getuid():
+                raise OSError("rich message index directory is not user-owned")
+            os.fchmod(directory_fd, 0o700)
+        finally:
+            os.close(directory_fd)
         try:
             with open(path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
