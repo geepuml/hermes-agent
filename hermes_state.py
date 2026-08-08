@@ -3072,10 +3072,12 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         self,
         fn: Callable[[sqlite3.Connection], T],
         patience_s: Optional[float] = None,
+        before_begin: Optional[Callable[[sqlite3.Connection], None]] = None,
     ) -> T:
         """Execute a write transaction with BEGIN IMMEDIATE and jitter retry.
 
-        *fn* receives the connection and should perform INSERT/UPDATE/DELETE
+        *before_begin*, when provided, runs under the Python connection lock
+        immediately before ``BEGIN IMMEDIATE``. *fn* receives the connection and should perform INSERT/UPDATE/DELETE
         statements.  The caller must NOT call ``commit()`` — that's handled
         here after *fn* returns.
 
@@ -3117,6 +3119,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         while True:
             try:
                 with self._lock:
+                    if before_begin is not None:
+                        before_begin(self._conn)
                     self._conn.execute("BEGIN IMMEDIATE")
                     try:
                         result = fn(self._conn)

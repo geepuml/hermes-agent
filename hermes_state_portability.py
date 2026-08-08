@@ -27,6 +27,10 @@ class SessionImportPlan(dict):
     """Bounded, content-free metadata for one validated import."""
 
 
+class _ImportBackupSnapshotChanged(RuntimeError):
+    """A foreign writer committed between backup completion and write lock."""
+
+
 _PORTABLE_SESSION_FIELDS = {
     "id", "source", "user_id", "model", "model_config", "system_prompt",
     "parent_session_id", "started_at", "ended_at", "end_reason", "input_tokens",
@@ -874,12 +878,43 @@ class SessionPortabilityMixin:
         source_by_id = {item["id"]: item for item in sessions if isinstance(item, dict) and "id" in item}
 
         backup_holder: Dict[str, Any] = {}
+        backup_data_version: Optional[int] = None
+
+        def _discard_prepared_backup() -> None:
+            path_value = backup_holder.get("path")
+            backup_holder.clear()
+            if not path_value:
+                return
+            path = Path(path_value)
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                return
+            directory_fd = os.open(
+                path.parent,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+            )
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+
+        def _prepare_backup(conn) -> None:
+            nonlocal backup_data_version
+            if backup_holder:
+                _discard_prepared_backup()
+            backup_holder.update(
+                self._create_verified_backup_from_connection(conn, backup_dir)
+            )
+            backup_data_version = conn.execute("PRAGMA data_version").fetchone()[0]
 
         def _do(conn):
             if create_backup:
-                backup_holder.update(
-                    self._create_verified_backup_from_connection(conn, backup_dir)
-                )
+                current_data_version = conn.execute("PRAGMA data_version").fetchone()[0]
+                if current_data_version != backup_data_version:
+                    raise _ImportBackupSnapshotChanged(
+                        "database changed after backup and before import transaction"
+                    )
             imported_ids = []
             for sid in plan["imported_ids"]:
                 item = normalized_by_id[sid]
@@ -980,12 +1015,25 @@ class SessionPortabilityMixin:
                 "errors": [],
             }
 
-        try:
-            return self._execute_write(_do)
-        except BaseException as exc:
-            if backup_holder:
-                setattr(exc, "backup_info", dict(backup_holder))
-            raise
+        for attempt in range(3):
+            try:
+                return self._execute_write(
+                    _do,
+                    before_begin=_prepare_backup if create_backup else None,
+                )
+            except _ImportBackupSnapshotChanged:
+                _discard_prepared_backup()
+                if attempt < 2:
+                    continue
+                raise RuntimeError(
+                    "database kept changing between backup and import; no import was performed"
+                )
+            except BaseException as exc:
+                if backup_holder:
+                    setattr(exc, "backup_info", dict(backup_holder))
+                raise
+
+        raise AssertionError("unreachable import retry state")
 
     def _create_verified_backup_from_connection(
         self,
@@ -1045,13 +1093,10 @@ class SessionPortabilityMixin:
                 ):
                     raise OSError("backup staging directory is not private")
                 staging_path = staging_directory / "backup.db"
-                serialized = source.serialize()
-                with open(staging_path, "xb") as staging_file:
-                    staging_file.write(serialized)
-                    staging_file.flush()
-                    os.fsync(staging_file.fileno())
                 target = sqlite3.connect(staging_path)
                 try:
+                    source.backup(target, pages=256, sleep=0.01)
+                    target.commit()
                     integrity = target.execute("PRAGMA integrity_check").fetchone()[0]
                     foreign_keys = [
                         list(row) for row in target.execute("PRAGMA foreign_key_check").fetchall()

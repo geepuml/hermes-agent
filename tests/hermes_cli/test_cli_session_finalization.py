@@ -56,6 +56,28 @@ def test_cli_close_reports_agent_persistence_failure():
     assert cli._persist_active_session_before_close() is False
 
 
+def test_cli_close_requires_explicit_agent_persistence_success():
+    agent = type(
+        "Agent",
+        (),
+        {
+            "session_id": "close-unknown",
+            "_session_messages": [{"role": "user", "content": "not proven durable"}],
+            "_pending_cli_user_message": None,
+            "_cached_system_prompt": "system",
+            "_session_persist_lock": None,
+            "_ensure_db_session": lambda self: None,
+            "_persist_session": lambda self, _messages, _history: None,
+        },
+    )()
+    cli = cli_mod.HermesCLI.__new__(cli_mod.HermesCLI)
+    cli.agent = agent
+    cli.session_id = agent.session_id
+    cli.conversation_history = []
+
+    assert cli._persist_active_session_before_close() is False
+
+
 def test_failed_final_persistence_leaves_session_row_open(tmp_path, capsys):
     db = SessionDB(db_path=tmp_path / "state.db")
     try:
@@ -167,7 +189,7 @@ def test_interactive_teardown_keeps_row_open_on_real_batch_failure(
         cli.conversation_history = []
         cli._resumed = False
         cli._agent_running = False
-        cli._delete_session_on_exit = False
+        cli._delete_session_on_exit = True
         cli._pending_relaunch = ["update"]
 
         released = []
@@ -179,7 +201,10 @@ def test_interactive_teardown_keeps_row_open_on_real_batch_failure(
         monkeypatch.setattr(cli, "_print_exit_summary", lambda *args, **kwargs: None)
         monkeypatch.setattr(cli, "_pet_start_anim", lambda: None)
         monkeypatch.setattr(cli, "_pet_stop_anim", lambda: None)
-        monkeypatch.setattr(cli_mod, "_run_cleanup", lambda **_kwargs: None)
+        cleanup_calls = []
+        monkeypatch.setattr(
+            cli_mod, "_run_cleanup", lambda **kwargs: cleanup_calls.append(kwargs)
+        )
         relaunched = []
         monkeypatch.setattr(
             "hermes_cli.relaunch.relaunch",
@@ -209,11 +234,13 @@ def test_interactive_teardown_keeps_row_open_on_real_batch_failure(
         cli.run()
 
         row = db.get_session(session_id)
+        assert row is not None
         assert row["ended_at"] is None
         assert row["end_reason"] is None
         assert db.get_messages(session_id) == []
         assert released == [session_id]
         assert relaunched == []
+        assert cleanup_calls == [{"notify_session_finalize": False}]
         assert "left open" in capsys.readouterr().err
     finally:
         db.close()

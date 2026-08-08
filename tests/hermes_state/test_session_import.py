@@ -147,7 +147,7 @@ def test_import_backup_uses_the_transaction_connection(db, monkeypatch, tmp_path
     observed = []
 
     def capture(source, _backup_dir=None):
-        observed.append(source is db._conn)
+        observed.append((source is db._conn, source.in_transaction))
         return {
             "path": str(tmp_path / "captured.db"),
             "sha256": "0" * 64,
@@ -163,7 +163,7 @@ def test_import_backup_uses_the_transaction_connection(db, monkeypatch, tmp_path
     )
 
     assert result["ok"] is True
-    assert observed == [True]
+    assert observed == [(True, False)]
 
 
 def test_backup_has_no_public_name_until_copy_completes(db, monkeypatch, tmp_path):
@@ -195,6 +195,72 @@ def test_backup_fsyncs_file_and_containing_directory(db, monkeypatch, tmp_path):
 
     assert any(stat.S_ISREG(mode) for mode in synced_modes)
     assert any(stat.S_ISDIR(mode) for mode in synced_modes)
+
+
+def test_backup_streams_without_serializing_entire_database(db, tmp_path):
+    class StreamingOnlySource:
+        def backup(self, target, **kwargs):
+            return db._conn.backup(target, **kwargs)
+
+        def serialize(self):
+            raise AssertionError("backup must not allocate the entire database image")
+
+    result = db._create_verified_backup_from_connection(
+        StreamingOnlySource(), tmp_path / "backups"
+    )
+
+    assert result["integrity_check"] == "ok"
+
+
+def test_import_recreates_backup_if_foreign_writer_commits_before_lock(
+    db, monkeypatch, tmp_path
+):
+    real_execute_write = db._execute_write
+    injected = False
+
+    def execute_with_one_foreign_commit(fn, patience_s=None, before_begin=None):
+        def wrapped_before_begin(conn):
+            nonlocal injected
+            assert before_begin is not None
+            before_begin(conn)
+            if not injected:
+                injected = True
+                foreign = sqlite3.connect(db.db_path)
+                try:
+                    foreign.execute(
+                        "INSERT OR REPLACE INTO state_meta(key, value) VALUES (?, ?)",
+                        ("backup-race-witness", "durable-before-import"),
+                    )
+                    foreign.commit()
+                finally:
+                    foreign.close()
+
+        return real_execute_write(
+            fn,
+            patience_s=patience_s,
+            before_begin=wrapped_before_begin,
+        )
+
+    monkeypatch.setattr(db, "_execute_write", execute_with_one_foreign_commit)
+    backup_dir = tmp_path / "backups"
+    result = db.import_sessions(
+        [record("race-safe-import")],
+        on_conflict="error",
+        create_backup=True,
+        backup_dir=backup_dir,
+    )
+
+    assert result["ok"] is True
+    assert injected is True
+    assert len(list(backup_dir.glob("state-*.db"))) == 1
+    backup = sqlite3.connect(result["backup"]["path"])
+    try:
+        assert backup.execute(
+            "SELECT value FROM state_meta WHERE key = ?",
+            ("backup-race-witness",),
+        ).fetchone()[0] == "durable-before-import"
+    finally:
+        backup.close()
 
 
 def test_plan_separates_requested_and_imported_message_totals(db):

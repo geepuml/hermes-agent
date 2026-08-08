@@ -14734,7 +14734,7 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
 
             agent._ensure_db_session()
             persisted = agent._persist_session(messages, conversation_history)
-            if persisted is False:
+            if persisted is not True:
                 return False
             if getattr(agent, "session_id", None):
                 self.session_id = agent.session_id
@@ -17944,7 +17944,8 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
             # /exit --delete: also remove the current session's transcripts
             # and SQLite history. Ported from google-gemini/gemini-cli#19332.
             if (
-                getattr(self, "_delete_session_on_exit", False)
+                session_finalized
+                and getattr(self, "_delete_session_on_exit", False)
                 and getattr(self, "_session_db", None)
                 and self.agent
             ):
@@ -17962,7 +17963,7 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
             # run_conversation() already fires this per-turn on normal completion,
             # so only fire here if the agent was mid-turn (_agent_running) when
             # the exit occurred, meaning run_conversation's hook didn't fire.
-            if self.agent and getattr(self, '_agent_running', False):
+            if session_finalized and self.agent and getattr(self, '_agent_running', False):
                 try:
                     from hermes_cli.lifecycle import invoke_hook as _invoke_hook
                     _invoke_hook(
@@ -17976,7 +17977,7 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
                     )
                 except Exception:
                     pass
-            _run_cleanup()
+            _run_cleanup(notify_session_finalize=session_finalized)
             self._print_exit_summary()
             self._release_active_session()
 
