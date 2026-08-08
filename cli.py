@@ -1369,62 +1369,66 @@ def _notify_single_query_session_finalize(cli, *, reason: str = "shutdown") -> N
         _single_query_finalize_attempted_session_ids.add(session_id)
 
 
-def _flush_one_shot_session_store(cli) -> None:
-    """Durably flush + finalize the one-shot session row before process exit.
-
-    The quiet/one-shot ``-q`` / ``-Q`` paths (including resume-or-create of a
-    titled session via ``-c <name> --create-if-missing``, the Bot Mode
-    bot-to-bot send) get exactly ONE turn and then exit. The interactive CLI
-    finalizes its session row on quit (``end_session(..., "cli_close")``) and
-    every later turn retries a transiently-failed transcript flush; the
-    one-shot path had neither, so:
-
-    - a turn whose in-loop ``_flush_messages_to_session_db`` failed under
-      write-lock contention (e.g. a busy multiplex gateway sharing state.db)
-      was silently lost — the reply reached stdout and agent.log but the
-      resumed session's stored history never changed (#88583);
-    - the resumed/created titled session row was left dangling open
-      (``ended_at``/``end_reason`` NULL) on every one-shot exit;
-    - queued async token-accounting deltas relied on interpreter-exit hooks,
-      which the kanban SIGTERM path's ``os._exit(0)`` skips entirely.
-
-    Idempotent and best-effort: ``_persist_session`` dedupes via the
-    per-message ``_DB_PERSISTED_MARKER`` stamps (already-written turns are
-    not re-written) and ``end_session`` no-ops on an already-ended row.
-    Sessions handed off to the gateway are owned by the gateway process and
-    are left strictly alone (#88234).
-    """
+def _finalize_owned_cli_session_row(cli) -> bool:
+    """Persist and end a CLI-owned row only after durability is confirmed."""
     agent = getattr(cli, "agent", None)
-    if agent is None:
-        return
     session_id = getattr(agent, "session_id", None) or getattr(cli, "session_id", None)
-    if not session_id or session_id in _handed_off_session_ids:
-        return
-    if getattr(agent, "_persist_disabled", False):
-        return
-    # Retry persistence for any rows the in-turn flush failed to write.
-    # ``cli.conversation_history`` holds the resumed history's live dicts, so
-    # passing it keeps restored messages identity-skipped even when the failed
-    # first flush never got to stamp them.
-    try:
-        msgs = getattr(agent, "_session_messages", None)
-        if isinstance(msgs, list) and msgs and hasattr(agent, "_persist_session"):
-            agent._persist_session(
-                msgs, getattr(cli, "conversation_history", None)
-            )
-    except Exception:
-        logger.debug("one-shot final session persist retry failed", exc_info=True)
+    if agent is None or not session_id:
+        return True
+    if session_id in _handed_off_session_ids or getattr(agent, "_persist_disabled", False):
+        return True
+
     db = getattr(agent, "_session_db", None) or getattr(cli, "_session_db", None)
     if db is None:
-        return
+        return True
+
+    try:
+        persist = getattr(cli, "_persist_active_session_before_close", None)
+        if callable(persist):
+            persisted = persist()
+        else:
+            persisted = True
+            messages = getattr(agent, "_session_messages", None)
+            if isinstance(messages, list) and messages and hasattr(agent, "_persist_session"):
+                persisted = agent._persist_session(
+                    messages, getattr(cli, "conversation_history", None)
+                )
+    except (Exception, KeyboardInterrupt) as exc:
+        logger.warning("Could not persist CLI session before close: %s", exc)
+        persisted = False
+
+    if persisted is False:
+        warning = (
+            "Warning: final transcript persistence failed; session row was left open "
+            "for audited recovery."
+        )
+        logger.warning("CLI session persistence failed before close")
+        print(warning, file=sys.stderr)
+        return False
+
     try:
         db.flush_token_counts()
     except Exception:
-        logger.debug("one-shot token-count drain failed", exc_info=True)
+        logger.debug("CLI token-count drain failed", exc_info=True)
     try:
         db.end_session(session_id, "cli_close")
-    except Exception:
-        logger.debug("one-shot end_session failed", exc_info=True)
+    except (Exception, KeyboardInterrupt) as exc:
+        logger.debug("Could not close CLI session in DB: %s", exc)
+        return False
+
+    if not getattr(cli, "_delete_session_on_exit", False):
+        discard_empty = getattr(cli, "_discard_session_if_empty", None)
+        if callable(discard_empty):
+            try:
+                discard_empty(session_id)
+            except (Exception, KeyboardInterrupt) as exc:
+                logger.debug("Could not prune empty CLI session: %s", exc)
+    return True
+
+
+def _flush_one_shot_session_store(cli) -> None:
+    """Durably flush and finalize a one-shot row before process exit."""
+    _finalize_owned_cli_session_row(cli)
 
 
 def _wait_for_oneshot_background_completions(cli) -> None:
@@ -17556,8 +17560,8 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
         except Exception:
             pass
 
-    def _persist_active_session_before_close(self):
-        """Best-effort SQLite/JSON flush before the CLI marks a session closed.
+    def _persist_active_session_before_close(self) -> bool:
+        """Flush SQLite/JSON state and report whether finalization is safe.
 
         ``run_conversation()`` normally persists at turn boundaries, but a
         terminal close/SIGHUP/SIGTERM can unwind the prompt_toolkit app while
@@ -17566,12 +17570,14 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
         session_search, and state.db do not lose the interrupted turn.
         """
         agent = getattr(self, "agent", None)
-        if not agent or not hasattr(agent, "_persist_session"):
-            return
+        if not agent:
+            return True
+        if not hasattr(agent, "_persist_session"):
+            return False
 
         persist_lock = getattr(agent, "_session_persist_lock", None)
 
-        def _snapshot_and_persist() -> None:
+        def _snapshot_and_persist() -> bool:
             # This snapshot must share the staging lock with ``chat()``. Without
             # it, close can retain a mutable history baseline just before chat
             # appends its pending dict; the later flush then mistakes that dict
@@ -17581,7 +17587,7 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
             if not isinstance(messages, list):
                 messages = getattr(self, "conversation_history", None)
             if not isinstance(messages, list):
-                return
+                return False
             if isinstance(pending_cli_message, dict) and not any(
                 message is pending_cli_message for message in messages
             ):
@@ -17590,7 +17596,7 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
                 # keeps any durable resumed prefix from being re-appended.
                 messages = [*messages, pending_cli_message]
             if not messages:
-                return
+                return True
 
             # A normal turn builds a new list that reuses the resumed-history dicts.
             # Keep that CLI history as the baseline so a signal between assigning
@@ -17623,24 +17629,27 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
                     _restore_or_build_system_prompt(agent, None, conversation_history)
                 except Exception:
                     logger.debug("Could not build system prompt during CLI close", exc_info=True)
-                    return
+                    return False
             if getattr(agent, "_cached_system_prompt", None) is None:
-                return
+                return False
 
             agent._ensure_db_session()
-            agent._persist_session(messages, conversation_history)
+            persisted = agent._persist_session(messages, conversation_history)
+            if persisted is False:
+                return False
             if getattr(agent, "session_id", None):
                 self.session_id = agent.session_id
                 getattr(self, "_write_terminal_breadcrumb", lambda: None)()
+            return True
 
         try:
             if persist_lock is None:
-                _snapshot_and_persist()
-            else:
-                with persist_lock:
-                    _snapshot_and_persist()
+                return _snapshot_and_persist()
+            with persist_lock:
+                return _snapshot_and_persist()
         except (Exception, KeyboardInterrupt) as e:
             logger.debug("Could not persist active CLI session before close: %s", e)
+            return False
 
     def _print_exit_summary(self, clear_screen: bool = True):
         """Print session resume info on exit, similar to Claude Code.
@@ -21311,27 +21320,14 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
             set_sudo_password_callback(None)
             set_approval_callback(None)
             set_secret_capture_callback(None)
-            # Flush any in-memory turn transcript before marking the session
-            # closed.  On SIGHUP/SIGTERM/window close the agent thread may not
-            # reach its normal run_conversation() persistence path before the
-            # daemon thread is reaped.
-            self._persist_active_session_before_close()
+            # Persist and close through one fail-closed durability gate.
+            _finalize_owned_cli_session_row(self)
 
-            # Close session in SQLite
             if hasattr(self, '_session_db') and self._session_db and self.agent:
-                try:
-                    self._session_db.end_session(self.agent.session_id, "cli_close")
-                except (Exception, KeyboardInterrupt) as e:
-                    logger.debug("Could not close session in DB: %s", e)
                 # Started-and-immediately-quit sessions never gained content;
                 # drop the empty row so /resume and `hermes sessions list`
                 # stay clean (gemini-cli#27770 port). No-op for resumed or
                 # titled sessions and anything with messages or children.
-                if not getattr(self, '_delete_session_on_exit', False):
-                    try:
-                        self._discard_session_if_empty(self.agent.session_id)
-                    except (Exception, KeyboardInterrupt) as e:
-                        logger.debug("Could not prune empty session: %s", e)
                 # /exit --delete: also remove the current session's transcripts
                 # and SQLite history. Ported from google-gemini/gemini-cli#19332.
                 if getattr(self, '_delete_session_on_exit', False):
