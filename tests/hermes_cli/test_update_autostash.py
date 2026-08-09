@@ -103,6 +103,60 @@ def test_reload_updated_runtime_modules_restores_new_hermes_constants_symbol(mon
     assert callable(hermes_constants.apply_subprocess_home_env)
 
 
+def test_reload_config_after_checkout_change_uses_pulled_schema(monkeypatch, tmp_path):
+    """Config migration must use config.py from the newly selected checkout."""
+    import hermes_cli.config as config
+
+    monkeypatch.setattr(config, "DEFAULT_CONFIG", {"_config_version": -1})
+    assert config.DEFAULT_CONFIG["_config_version"] == -1
+
+    commands = []
+
+    def fake_run(cmd, **kwargs):
+        commands.append(cmd)
+        return SimpleNamespace(returncode=1, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    reload_config = getattr(hermes_main, "_reload_config_after_checkout_change")
+    reloaded = reload_config(["git"], tmp_path, "old-sha")
+
+    assert reloaded is True
+    assert config.DEFAULT_CONFIG["_config_version"] > 0
+    assert commands == [
+        [
+            "git",
+            "diff",
+            "--quiet",
+            "old-sha",
+            "HEAD",
+            "--",
+            "hermes_cli/config.py",
+        ]
+    ]
+
+
+def test_reload_config_after_checkout_change_rejects_indeterminate_diff(
+    monkeypatch, tmp_path
+):
+    """A failed comparison must not silently keep the stale config module."""
+    monkeypatch.setattr(
+        "subprocess.run",
+        lambda *args, **kwargs: SimpleNamespace(
+            returncode=128, stdout="", stderr="fatal: bad revision"
+        ),
+    )
+
+    reload_config = getattr(hermes_main, "_reload_config_after_checkout_change")
+    with pytest.raises(RuntimeError, match="could not compare config schema"):
+        reload_config(["git"], tmp_path, "missing-sha")
+
+
+def test_reload_config_after_checkout_change_requires_previous_sha(tmp_path):
+    reload_config = getattr(hermes_main, "_reload_config_after_checkout_change")
+    with pytest.raises(RuntimeError, match="starting revision"):
+        reload_config(["git"], tmp_path, None)
+
+
 
 
 
@@ -131,6 +185,10 @@ def _make_update_side_effect(
             return SimpleNamespace(stdout="", stderr="", returncode=0)
         if "rev-parse" in joined and "--abbrev-ref" in joined:
             return SimpleNamespace(stdout=f"{current_branch}\n", stderr="", returncode=0)
+        if cmd[-2:] == ["rev-parse", "HEAD"]:
+            return SimpleNamespace(
+                stdout="starting-sha\n", stderr="", returncode=0
+            )
         if "checkout" in joined and "main" in joined:
             return SimpleNamespace(stdout="", stderr="", returncode=0)
         if "rev-list" in joined:

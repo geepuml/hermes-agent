@@ -85,6 +85,49 @@ def _reload_updated_runtime_modules() -> None:
     except Exception as exc:
         logger.debug("Could not refresh update runtime modules: %s", exc)
 
+
+def _reload_config_after_checkout_change(git_cmd, root, previous_sha) -> bool:
+    """Reload ``hermes_cli.config`` when the selected checkout changed it.
+
+    The updater keeps running in the pre-update interpreter.  A branch switch
+    can therefore install a newer config schema while the later migration
+    block still sees the old module object.  Compare the original checkout to
+    the installed HEAD and reload only when config.py actually changed, which
+    avoids disturbing unrelated update state and test patch surfaces.
+    """
+    if not previous_sha:
+        raise RuntimeError(
+            "could not determine the starting revision for config schema comparison"
+        )
+    changed = subprocess.run(
+        git_cmd
+        + [
+            "diff",
+            "--quiet",
+            previous_sha,
+            "HEAD",
+            "--",
+            "hermes_cli/config.py",
+        ],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if changed.returncode == 0:
+        return False
+    if changed.returncode != 1:
+        detail = (changed.stderr or changed.stdout or "git diff failed").strip()
+        raise RuntimeError(f"could not compare config schema across update: {detail}")
+
+    import importlib
+    import hermes_cli.config as config_module
+
+    importlib.invalidate_caches()
+    importlib.reload(config_module)
+    return True
+
 # Critical files that Hermes must be able to import immediately after an
 # update/install. Most are imported on every CLI startup; ``web_server.py``
 # is the desktop/dashboard backend path that a fresh Windows install launches
@@ -3773,6 +3816,15 @@ def _cmd_update_impl(args, gateway_mode: bool):
                     print(f"  {stderr.splitlines()[0]}")
             sys.exit(1)
 
+        # Preserve the source revision that launched this updater.  A requested
+        # branch may be created directly at origin/<branch>, making the later
+        # rev-list count zero even though the checkout changed underneath this
+        # still-running interpreter.
+        starting_head_sha = _capture_head_sha(git_cmd, _m().PROJECT_ROOT)
+        if not starting_head_sha:
+            print("✗ Could not determine the starting revision; update aborted before checkout.")
+            sys.exit(1)
+
         # Get current branch (returns literal "HEAD" when detached)
         result = subprocess.run(
             git_cmd + ["rev-parse", "--abbrev-ref", "HEAD"],
@@ -3782,6 +3834,9 @@ def _cmd_update_impl(args, gateway_mode: bool):
             check=True,
         )
         current_branch = result.stdout.strip()
+        explicit_branch_transition = bool(getattr(args, "branch", None)) and (
+            current_branch != branch
+        )
 
         # If user is on a different branch than the update target, switch
         # to the target. When the target is "main" this is the historical
@@ -3848,7 +3903,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
         )
         commit_count = int(result.stdout.strip())
 
-        if commit_count == 0:
+        if commit_count == 0 and not explicit_branch_transition:
             _invalidate_update_cache()
 
             # Even if origin is up to date, the fork may be behind upstream
@@ -4023,7 +4078,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
                         text=True, encoding="utf-8", errors="replace",
                     )
                     if rollback_result.returncode == 0:
-                        print("  ✓ Rollback complete — your install is unchanged.")
+                        print("  ✓ Source rollback complete.")
                         print("  Try ``hermes update`` again later once a fix lands.")
                     else:
                         print("  ✗ Rollback failed. Recover manually with:")
@@ -4034,6 +4089,34 @@ def _cmd_update_impl(args, gateway_mode: bool):
                     print()
                     print("  Could not capture pre-pull SHA — recover manually with:")
                     print(f"    cd {_m().PROJECT_ROOT} && git reflog && git reset --hard <prev-sha>")
+
+                # A named-branch update may have switched from another safe
+                # branch before discovering that the selected source is bad.
+                # Restore that original checkout even when the target branch
+                # was created directly at origin/<branch> and pre_pull_sha is
+                # therefore unavailable or already names the bad tip.
+                if current_branch != branch:
+                    restore_checkout_cmd = (
+                        git_cmd + ["checkout", "--detach", starting_head_sha]
+                        if current_branch == "HEAD"
+                        else git_cmd + ["checkout", current_branch]
+                    )
+                    restore_checkout = subprocess.run(
+                        restore_checkout_cmd,
+                        cwd=_m().PROJECT_ROOT,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                    )
+                    if restore_checkout.returncode == 0:
+                        print("  ✓ Original active checkout restored.")
+                    else:
+                        print("  ✗ Could not restore the original active checkout.")
+                        if restore_checkout.stderr.strip():
+                            print(
+                                f"    ({restore_checkout.stderr.strip().splitlines()[0]})"
+                            )
                 sys.exit(1)
 
             update_succeeded = True
@@ -4165,6 +4248,9 @@ def _cmd_update_impl(args, gateway_mode: bool):
             )
         _m()._record_bytecode_fingerprint()
         _m()._reload_updated_runtime_modules()
+        _m()._reload_config_after_checkout_change(
+            git_cmd, _m().PROJECT_ROOT, starting_head_sha
+        )
 
         # Upgrade pip before lazy refreshes — stale pip can fail source builds
         # and leave partially-written packages (#57828).

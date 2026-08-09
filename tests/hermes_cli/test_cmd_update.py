@@ -20,6 +20,9 @@ def _make_run_side_effect(branch="main", verify_ok=True, commit_count="0"):
         if "rev-parse" in joined and "--abbrev-ref" in joined:
             return subprocess.CompletedProcess(cmd, 0, stdout=f"{branch}\n", stderr="")
 
+        if cmd[-2:] == ["rev-parse", "HEAD"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="starting-sha\n", stderr="")
+
         # git rev-parse --verify origin/{branch}  (check remote branch exists)
         if "rev-parse" in joined and "--verify" in joined:
             rc = 0 if verify_ok else 128
@@ -424,7 +427,16 @@ class TestCmdUpdateBranchFlag:
     target without monkey-patching the implementation.
     """
 
-    def _branch_side_effect(self, current_branch, target_branch, *, checkout_fails=False, track_fails=False, commit_count="0"):
+    def _branch_side_effect(
+        self,
+        current_branch,
+        target_branch,
+        *,
+        checkout_fails=False,
+        track_fails=False,
+        commit_count="0",
+        starting_sha: str | None = "starting-sha",
+    ):
         """Mock side-effect that knows about checkout/track behavior.
 
         - ``current_branch``  what ``git rev-parse --abbrev-ref HEAD`` returns
@@ -442,14 +454,27 @@ class TestCmdUpdateBranchFlag:
             if "rev-parse" in joined and "--abbrev-ref" in joined:
                 return subprocess.CompletedProcess(cmd, 0, stdout=f"{current_branch}\n", stderr="")
 
+            if cmd[-2:] == ["rev-parse", "HEAD"]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0 if starting_sha else 1,
+                    stdout=f"{starting_sha}\n" if starting_sha else "",
+                    stderr="" if starting_sha else "fatal: cannot resolve HEAD",
+                )
+
             if "checkout" in joined and "-B" in joined:
                 rc = 128 if track_fails else 0
                 err = f"fatal: '{target_branch}' did not match any file(s) known to git\n" if track_fails else ""
                 return subprocess.CompletedProcess(cmd, rc, stdout="", stderr=err)
 
             if "checkout" in joined and "-B" not in joined and "rev-parse" not in joined:
-                rc = 128 if checkout_fails else 0
-                err = f"error: pathspec '{target_branch}' did not match\n" if checkout_fails else ""
+                is_target_checkout = target_branch in cmd
+                rc = 128 if checkout_fails and is_target_checkout else 0
+                err = (
+                    f"error: pathspec '{target_branch}' did not match\n"
+                    if rc
+                    else ""
+                )
                 return subprocess.CompletedProcess(cmd, rc, stdout="", stderr=err)
 
             if "rev-list" in joined:
@@ -480,6 +505,105 @@ class TestCmdUpdateBranchFlag:
         # the ff-only merge must target origin/bb/gui
         merge_cmds = [c for c in commands if "merge --ff-only" in c]
         assert any("origin/bb/gui" in c and "origin/main" not in c for c in merge_cmds), merge_cmds
+
+    @patch("shutil.which", return_value=None)
+    @patch("subprocess.run")
+    def test_explicit_branch_transition_refreshes_when_remote_tip_is_current(
+        self, mock_run, _mock_which, capsys
+    ):
+        """A newly-created tracking branch is a requested update transition.
+
+        ``checkout -B`` places HEAD directly at ``origin/<branch>``, so the
+        subsequent rev-list count is zero.  The updater must still stay on the
+        explicitly requested branch and run the refresh pipeline rather than
+        restoring the original branch as an "already current" no-op.
+        """
+        mock_run.side_effect = self._branch_side_effect(
+            current_branch="main",
+            target_branch="integration/native-session-import",
+            checkout_fails=True,
+            commit_count="0",
+        )
+        args = SimpleNamespace(branch="integration/native-session-import")
+
+        cmd_update(args)
+
+        commands = [" ".join(str(a) for a in c.args[0]) for c in mock_run.call_args_list]
+        assert any(
+            "checkout -B integration/native-session-import "
+            "origin/integration/native-session-import" in c
+            for c in commands
+        ), commands
+        assert any(
+            "merge --ff-only origin/integration/native-session-import" in c
+            for c in commands
+        ), commands
+        assert not any(c.endswith(" checkout main") for c in commands), commands
+        assert "Update complete!" in capsys.readouterr().out
+
+    @patch("shutil.which", return_value=None)
+    @patch("subprocess.run")
+    def test_explicit_current_branch_with_zero_commits_remains_noop(
+        self, mock_run, _mock_which, capsys
+    ):
+        mock_run.side_effect = self._branch_side_effect(
+            current_branch="integration/native-session-import",
+            target_branch="integration/native-session-import",
+            commit_count="0",
+        )
+        args = SimpleNamespace(branch="integration/native-session-import")
+
+        cmd_update(args)
+
+        commands = [" ".join(str(a) for a in c.args[0]) for c in mock_run.call_args_list]
+        assert not any("merge --ff-only" in c for c in commands), commands
+        assert "Already up to date!" in capsys.readouterr().out
+
+    @patch("shutil.which", return_value=None)
+    @patch("subprocess.run")
+    def test_explicit_branch_transition_restores_original_checkout_on_bad_source(
+        self, mock_run, _mock_which, monkeypatch, capsys
+    ):
+        """A bad newly-selected branch must not remain the active install."""
+        mock_run.side_effect = self._branch_side_effect(
+            current_branch="main",
+            target_branch="integration/native-session-import",
+            checkout_fails=True,
+            commit_count="0",
+        )
+        monkeypatch.setattr(
+            "hermes_cli.update_cmd._validate_critical_files_syntax",
+            lambda _root: (False, "hermes_cli/config.py", "SyntaxError"),
+        )
+        args = SimpleNamespace(branch="integration/native-session-import")
+
+        with pytest.raises(SystemExit) as exc_info:
+            cmd_update(args)
+
+        assert exc_info.value.code == 1
+        commands = [" ".join(str(a) for a in c.args[0]) for c in mock_run.call_args_list]
+        assert any(c.endswith(" checkout main") for c in commands), commands
+        assert "active checkout restored" in capsys.readouterr().out
+
+    @patch("shutil.which", return_value=None)
+    @patch("subprocess.run")
+    def test_explicit_branch_aborts_before_checkout_without_starting_revision(
+        self, mock_run, _mock_which, capsys
+    ):
+        mock_run.side_effect = self._branch_side_effect(
+            current_branch="HEAD",
+            target_branch="integration/native-session-import",
+            starting_sha=None,
+        )
+        args = SimpleNamespace(branch="integration/native-session-import")
+
+        with pytest.raises(SystemExit) as exc_info:
+            cmd_update(args)
+
+        assert exc_info.value.code == 1
+        commands = [" ".join(str(a) for a in c.args[0]) for c in mock_run.call_args_list]
+        assert not any(" checkout " in c for c in commands), commands
+        assert "starting revision" in capsys.readouterr().out
 
 
     @patch("shutil.which", return_value=None)

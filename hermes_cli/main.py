@@ -5121,6 +5121,7 @@ from hermes_cli.update_cmd import (  # noqa: F401
     _refresh_active_lazy_features,
     _refresh_active_memory_provider_dependencies,
     _refresh_windows_gateway_launchers,
+    _reload_config_after_checkout_change,
     _reload_updated_runtime_modules,
     _resolve_pre_update_backup_mode,
     _resolve_stash_selector,
