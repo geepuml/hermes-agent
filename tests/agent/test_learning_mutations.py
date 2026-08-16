@@ -91,3 +91,20 @@ def test_memory_writes_match_memory_tool_format(home):
 
     assert entries == ["alpha rewritten", "beta note"]
     assert path.read_text(encoding="utf-8") == ENTRY_DELIMITER.join(entries)
+
+
+def test_journey_edit_and_delete_traverse_memory_persistence_seam(home):
+    from tools.memory_tool import _capture_memory_persistence
+
+    with _capture_memory_persistence() as events:
+        assert lm.edit_node("memory:memory:0", "alpha rewritten")["ok"]
+        assert lm.delete_node("memory:memory:0")["ok"]
+
+    assert [(event.target, event.entry_count) for event in events] == [
+        ("memory", 2),
+        ("memory", 1),
+    ]
+    assert all(
+        event.path == str((home / "memories" / "MEMORY.md").absolute())
+        for event in events
+    )

@@ -27,9 +27,11 @@ import json
 import logging
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from hermes_constants import get_hermes_home
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, Iterator, List, Optional, Tuple
 
 from utils import atomic_write_text
 
@@ -65,6 +67,40 @@ MEMORY_BLOCK_HEADERS = {
 }
 
 ENTRY_DELIMITER = "\n§\n"
+
+
+@dataclass(frozen=True, slots=True)
+class _MemoryPersistenceEvent:
+    """Content-free evidence that one exact memory serialization committed."""
+
+    target: str
+    path: str
+    entry_count: int
+
+
+_MEMORY_PERSISTENCE_CAPTURES: ContextVar[
+    tuple[List[_MemoryPersistenceEvent], ...]
+] = ContextVar("memory_persistence_captures", default=())
+
+
+@contextmanager
+def _capture_memory_persistence() -> Iterator[List[_MemoryPersistenceEvent]]:
+    """Capture successful ``MemoryStore._write_file`` calls in this context.
+
+    This private diagnostic seam is deliberately closed: it emits immutable,
+    content-free records into an in-memory list and has no callback that could
+    approve, reject, transform, or otherwise influence a persistence attempt.
+    Nested captures each receive the same event and ContextVar scoping prevents
+    unrelated concurrent tasks from sharing records.
+    """
+    events: List[_MemoryPersistenceEvent] = []
+    token = _MEMORY_PERSISTENCE_CAPTURES.set(
+        _MEMORY_PERSISTENCE_CAPTURES.get() + (events,)
+    )
+    try:
+        yield events
+    finally:
+        _MEMORY_PERSISTENCE_CAPTURES.reset(token)
 
 
 # ---------------------------------------------------------------------------
@@ -874,6 +910,20 @@ class MemoryStore:
             atomic_write_text(path, content, tmp_prefix=".mem_")
         except (OSError, IOError) as e:
             raise RuntimeError(f"Failed to write memory file {path}: {e}")
+
+        captures = _MEMORY_PERSISTENCE_CAPTURES.get()
+        if captures:
+            target = {
+                "MEMORY.md": "memory",
+                "USER.md": "user",
+            }.get(path.name, "unknown")
+            event = _MemoryPersistenceEvent(
+                target=target,
+                path=str(path.absolute()),
+                entry_count=len(entries),
+            )
+            for events in captures:
+                events.append(event)
 
 
 def load_on_disk_store() -> "MemoryStore":

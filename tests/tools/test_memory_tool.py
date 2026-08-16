@@ -2,10 +2,13 @@
 
 import json
 import pytest
+from dataclasses import FrozenInstanceError, fields
 from pathlib import Path
 
 from tools.memory_tool import (
     MemoryStore,
+    _MemoryPersistenceEvent,
+    _capture_memory_persistence,
     memory_tool,
     _scan_memory_content,
 )
@@ -245,6 +248,90 @@ class TestMemoryConsolidationGracefulDegrade:
 
 
 class TestMemoryStorePersistence:
+    def test_capture_is_closed_non_mutating_and_observes_native_actions(self, store):
+        store.memory_entries = ["replace me", "remove me"]
+        store.save_to_disk("memory")
+
+        snapshot_before = dict(store._system_prompt_snapshot)
+        with _capture_memory_persistence() as events:
+            assert store.add("memory", "added")["success"] is True
+            assert store.replace("memory", "replace me", "replaced")["success"] is True
+            assert store.remove("memory", "remove me")["success"] is True
+            assert store.apply_batch(
+                "memory", [{"action": "add", "content": "batched"}]
+            )["success"] is True
+            assert store.add("memory", "batched")["success"] is True
+
+        assert [event.target for event in events] == ["memory"] * 4
+        assert [event.entry_count for event in events] == [3, 3, 2, 3]
+        assert store._system_prompt_snapshot == snapshot_before
+        assert store.memory_entries == ["replaced", "added", "batched"]
+        assert all(event.path == str(store._path_for("memory").absolute()) for event in events)
+        assert [field.name for field in fields(_MemoryPersistenceEvent)] == [
+            "target",
+            "path",
+            "entry_count",
+        ]
+        assert not hasattr(events[0], "entries")
+        with pytest.raises(FrozenInstanceError):
+            events[0].entry_count = 99
+
+    def test_capture_emits_only_after_successful_persistence(self, store, monkeypatch):
+        def fail_write(*args, **kwargs):
+            raise OSError("synthetic write failure")
+
+        monkeypatch.setattr("tools.memory_tool.atomic_write_text", fail_write)
+        with _capture_memory_persistence() as events:
+            with pytest.raises(RuntimeError, match="synthetic write failure"):
+                store.save_to_disk("memory")
+
+        assert events == []
+
+    def test_nested_and_concurrent_captures_are_context_local(self, tmp_path):
+        import asyncio
+
+        outer_path = tmp_path / "outer" / "MEMORY.md"
+        with _capture_memory_persistence() as outer:
+            with _capture_memory_persistence() as inner:
+                MemoryStore._write_file(outer_path, ["nested"])
+            MemoryStore._write_file(outer_path, ["outer only"])
+
+        assert [event.entry_count for event in outer] == [1, 1]
+        assert [event.entry_count for event in inner] == [1]
+
+        async def capture_one(name):
+            path = tmp_path / name / "MEMORY.md"
+            with _capture_memory_persistence() as events:
+                await asyncio.sleep(0)
+                MemoryStore._write_file(path, [name])
+                await asyncio.sleep(0)
+            return events
+
+        async def run_captures():
+            return await asyncio.gather(
+                capture_one("left"),
+                capture_one("right"),
+            )
+
+        left, right = asyncio.run(run_captures())
+        assert [event.path for event in left] == [
+            str((tmp_path / "left" / "MEMORY.md").absolute())
+        ]
+        assert [event.path for event in right] == [
+            str((tmp_path / "right" / "MEMORY.md").absolute())
+        ]
+
+    def test_capture_does_not_leak_into_unrelated_thread(self, tmp_path):
+        from concurrent.futures import ThreadPoolExecutor
+
+        path = tmp_path / "thread" / "MEMORY.md"
+        with _capture_memory_persistence() as events:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(MemoryStore._write_file, path, ["threaded"]).result()
+
+        assert events == []
+        assert MemoryStore._read_file(path) == ["threaded"]
+
     def test_save_and_load_roundtrip(self, tmp_path, monkeypatch):
         monkeypatch.setattr("tools.memory_tool.get_memory_dir", lambda: tmp_path)
 

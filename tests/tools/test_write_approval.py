@@ -84,7 +84,11 @@ def test_cli_memory_approve_without_live_agent_uses_fresh_store(hermes_home, cap
     returned "memory store unavailable" and applied nothing. The CLI handler must
     fall back to a freshly loaded on-disk store, like the gateway path does."""
     import json
-    from tools.memory_tool import memory_tool, MemoryStore
+    from tools.memory_tool import (
+        MemoryStore,
+        _capture_memory_persistence,
+        memory_tool,
+    )
     from tools import write_approval as wa
     from hermes_cli.cli_commands_mixin import CLICommandsMixin
 
@@ -97,7 +101,8 @@ def test_cli_memory_approve_without_live_agent_uses_fresh_store(hermes_home, cap
     # Bare CLI handler with no live agent → store resolves to None pre-fix.
     handler = CLICommandsMixin.__new__(CLICommandsMixin)
     handler.agent = None
-    handler._handle_memory_command("/memory approve all")
+    with _capture_memory_persistence() as events:
+        handler._handle_memory_command("/memory approve all")
 
     out = capsys.readouterr().out
     assert "memory store unavailable" not in out, out
@@ -106,6 +111,7 @@ def test_cli_memory_approve_without_live_agent_uses_fresh_store(hermes_home, cap
     # The approved write landed in a freshly loaded on-disk store (MEMORY.md).
     reloaded = MemoryStore(); reloaded.load_from_disk()
     assert any("remember the launch date" in e for e in reloaded.memory_entries)
+    assert [(event.target, event.entry_count) for event in events] == [("memory", 1)]
 
 
 def test_load_on_disk_store_honors_configured_char_limits(hermes_home, monkeypatch):
