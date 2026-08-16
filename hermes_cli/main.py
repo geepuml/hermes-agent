@@ -11043,6 +11043,7 @@ def cmd_memory(args):
         print("  Saved to config.yaml\n")
     elif sub == "reset":
         from hermes_constants import get_hermes_home, display_hermes_home
+        from tools.memory_tool import MemoryStore
 
         mem_dir = get_hermes_home() / "memories"
         target = getattr(args, "target", "all")
@@ -11054,7 +11055,9 @@ def cmd_memory(args):
 
         # Check what exists
         existing = [
-            (f, desc) for f, desc in files_to_reset if (mem_dir / f).exists()
+            (f, desc)
+            for f, desc in files_to_reset
+            if (mem_dir / f).exists() or (mem_dir / f).is_symlink()
         ]
         if not existing:
             print(
@@ -11062,10 +11065,10 @@ def cmd_memory(args):
             )
             return
 
-        print("\n  This will permanently erase the following memory files:")
+        print("\n  This will permanently erase the contents of these memory files:")
         for f, desc in existing:
             path = mem_dir / f
-            size = path.stat().st_size
+            size = path.lstat().st_size
             print(f"    ◆ {f} ({desc}) — {size:,} bytes")
 
         if not getattr(args, "yes", False):
@@ -11078,9 +11081,22 @@ def cmd_memory(args):
                 print("  Cancelled.\n")
                 return
 
+        target_for_file = {"MEMORY.md": "memory", "USER.md": "user"}
+        try:
+            cleared_targets = set(
+                MemoryStore.clear_targets(
+                    [target_for_file[f] for f, _desc in existing]
+                )
+            )
+        except (OSError, RuntimeError) as exc:
+            print(f"  ✗ Could not clear memory: {exc}")
+            print("\n  Memory reset incomplete; one or more stores were left unchanged.")
+            return
         for f, desc in existing:
-            (mem_dir / f).unlink()
-            print(f"  ✓ Deleted {f} ({desc})")
+            if target_for_file[f] in cleared_targets:
+                print(f"  ✓ Cleared {f} ({desc})")
+            else:
+                print(f"  • {f} was already absent")
 
         print(
             "\n  Memory reset complete. New sessions will start with a blank slate."

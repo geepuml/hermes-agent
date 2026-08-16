@@ -1190,7 +1190,7 @@ export const api = {
       body: JSON.stringify({ provider }),
     }),
   resetMemory: (target: "all" | "memory" | "user") =>
-    fetchJSON<{ ok: boolean; deleted: string[] }>("/api/memory/reset", {
+    fetchJSON<{ ok: boolean; cleared: string[] }>("/api/memory/reset", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ target }),

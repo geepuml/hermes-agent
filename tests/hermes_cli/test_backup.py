@@ -1244,5 +1244,28 @@ class TestMemoryProviderExternalPaths:
         assert not (hermes_home / "_external").exists()
 
 
+def test_backup_import_is_declared_raw_restore_bypass(tmp_path, monkeypatch):
+    """Pin the known raw-restore bypass until ledger-aware restore exists."""
+    from hermes_cli.backup import run_import
+    from tools.memory_tool import _capture_memory_persistence
+
+    hermes_home = tmp_path / ".hermes"
+    (hermes_home / "memories").mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    zip_path = tmp_path / "backup.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("config.yaml", "model: {}\n")
+        zf.writestr("memories/MEMORY.md", "restored raw bytes\n")
+
+    with _capture_memory_persistence() as events:
+        run_import(Namespace(zipfile=str(zip_path), force=True))
+
+    assert events == []
+    assert (
+        hermes_home / "memories" / "MEMORY.md"
+    ).read_bytes() == b"restored raw bytes\n"
+
+
 
 

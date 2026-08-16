@@ -463,6 +463,18 @@ class TestExistingMemoryStorePreserved:
         assert len(backups) == 1
         assert backups[0].read_text(encoding="utf-8") == EXISTING_MEMORY
 
+    def test_import_is_declared_bulk_merge_bypass(
+            self, claude_tree, seeded_home):
+        from tools.memory_tool import _capture_memory_persistence
+
+        with _capture_memory_persistence() as events:
+            run_import("claude-code", claude_tree, seeded_home, execute=True)
+
+        assert events == []
+        assert "type hints" in (
+            seeded_home / "memories" / "MEMORY.md"
+        ).read_text(encoding="utf-8")
+
 
 # ---------------------------------------------------------------------------
 # config.yaml preservation (sibling of the MEMORY.md case above)

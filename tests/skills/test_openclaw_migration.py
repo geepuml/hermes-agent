@@ -69,6 +69,35 @@ def test_merge_entries_respects_limit_and_reports_overflow():
     assert overflowed == ["gamma is too long"]
 
 
+def test_memory_migration_is_declared_bulk_merge_bypass(tmp_path: Path):
+    from tools.memory_tool import _capture_memory_persistence
+
+    mod = load_module()
+    source = tmp_path / "SOURCE.md"
+    source.write_text("- imported memory\n", encoding="utf-8")
+    target = tmp_path / ".hermes"
+    migrator = mod.Migrator(
+        source_root=tmp_path,
+        target_root=target,
+        execute=True,
+        workspace_target=None,
+        overwrite=False,
+        migrate_secrets=False,
+        output_dir=target / "migration-report",
+    )
+
+    for filename, limit, kind in (
+        ("MEMORY.md", 2200, "memory"),
+        ("USER.md", 1375, "user-profile"),
+    ):
+        destination = target / "memories" / filename
+        with _capture_memory_persistence() as events:
+            migrator.migrate_memory(source, destination, limit, kind)
+
+        assert events == []
+        assert "imported memory" in destination.read_text(encoding="utf-8")
+
+
 
 
 
@@ -520,8 +549,12 @@ def test_daily_memory_merged(tmp_path: Path):
         workspace_target=None, overwrite=False, migrate_secrets=False, output_dir=None,
         selected_options={"daily-memory"},
     )
-    report = migrator.migrate()
+    from tools.memory_tool import _capture_memory_persistence
+
+    with _capture_memory_persistence() as events:
+        report = migrator.migrate()
     mem_path = target / "memories" / "MEMORY.md"
+    assert events == []  # declared bypass pending sanctioned bulk-merge authority
     assert mem_path.exists()
     content = mem_path.read_text(encoding="utf-8")
     assert "dark mode" in content

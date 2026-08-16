@@ -327,7 +327,7 @@ export default function SystemPage() {
           const res = await api.resetMemory(
             target as "all" | "memory" | "user",
           );
-          showToast(`Reset: ${res.deleted.join(", ") || "nothing"}`, "success");
+          showToast(`Reset: ${res.cleared.join(", ") || "nothing"}`, "success");
           loadAll();
         } catch (e) {
           showToast(`Reset failed: ${e}`, "error");

@@ -895,6 +895,46 @@ class TestEdgeCases:
         assert cloned_config["model"] == "cloned"
         assert (target_dir / ".env").read_text().strip() == "SECRET=yes"
 
+    def test_clone_all_is_inactive_profile_bootstrap_not_active_memory_write(
+        self, profile_env
+    ):
+        from tools.memory_tool import _capture_memory_persistence
+
+        default_home = profile_env / ".hermes"
+        source = default_home / "memories" / "MEMORY.md"
+        source.parent.mkdir(parents=True)
+        source.write_text("source memory", encoding="utf-8")
+
+        with _capture_memory_persistence() as events:
+            target = create_profile("clone", clone_all=True, no_alias=True)
+
+        assert events == []
+        assert (target / "memories" / "MEMORY.md").read_text(
+            encoding="utf-8"
+        ) == "source memory"
+        assert source.read_text(encoding="utf-8") == "source memory"
+
+    def test_clone_all_memory_symlink_is_declared_isolation_blocker(
+        self, profile_env
+    ):
+        from tools.memory_tool import _capture_memory_persistence
+
+        default_home = profile_env / ".hermes"
+        outside = profile_env / "shared-memory.md"
+        outside.write_text("shared alias", encoding="utf-8")
+        source = default_home / "memories" / "MEMORY.md"
+        source.parent.mkdir(parents=True)
+        source.symlink_to(outside)
+
+        with _capture_memory_persistence() as events:
+            target = create_profile("linked-clone", clone_all=True, no_alias=True)
+
+        cloned = target / "memories" / "MEMORY.md"
+        assert events == []
+        assert cloned.is_symlink()
+        assert cloned.resolve() == outside.resolve()
+        assert outside.read_text(encoding="utf-8") == "shared alias"
+
 
 
 class TestProfilesToServe:

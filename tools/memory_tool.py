@@ -26,7 +26,7 @@ Design:
 import json
 import logging
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -400,6 +400,53 @@ class MemoryStore:
         """Persist entries to the appropriate file. Called after every mutation."""
         get_memory_dir().mkdir(parents=True, exist_ok=True)
         self._write_file(self._path_for(target), self._entries_for(target))
+
+    @classmethod
+    def clear_target(cls, target: str) -> bool:
+        """Clear one native store through the protected persistence seam."""
+        return bool(cls.clear_targets([target]))
+
+    @classmethod
+    def clear_targets(cls, targets: List[str]) -> List[str]:
+        """Preflight and clear native stores under one deterministic lock set.
+
+        This closes first-party reset bypasses and prevents preflight failures
+        from partially clearing ``target=all``.  Multi-file crash atomicity is a
+        later ledger/journal concern and is not claimed here.
+        """
+        ordered = sorted(dict.fromkeys(targets))
+        unknown = [target for target in ordered if target not in {"memory", "user"}]
+        if unknown:
+            raise ValueError(f"Unknown memory target: {unknown[0]}")
+        memory_dir = get_memory_dir()
+        if memory_dir.is_symlink():
+            raise OSError(f"Refusing to reset through symlinked memory directory: {memory_dir}")
+        paths = {target: cls._path_for(target) for target in ordered}
+        for path in paths.values():
+            if path.is_symlink():
+                raise OSError(f"Refusing to reset symlinked memory file: {path}")
+
+        with ExitStack() as locks:
+            for path in sorted(paths.values(), key=lambda item: str(item.absolute())):
+                locks.enter_context(cls._file_lock(path))
+
+            if memory_dir.is_symlink():
+                raise OSError(
+                    f"Refusing to reset through symlinked memory directory: {memory_dir}"
+                )
+
+            existing = []
+            for target in ordered:
+                path = paths[target]
+                if not path.exists():
+                    continue
+                if path.is_symlink():
+                    raise OSError(f"Refusing to reset symlinked memory file: {path}")
+                existing.append(target)
+
+            for target in existing:
+                cls._write_file(paths[target], [])
+        return existing
 
     def _entries_for(self, target: str) -> List[str]:
         if target == "user":

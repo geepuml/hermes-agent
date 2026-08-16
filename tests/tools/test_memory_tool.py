@@ -332,6 +332,48 @@ class TestMemoryStorePersistence:
         assert events == []
         assert MemoryStore._read_file(path) == ["threaded"]
 
+    def test_clear_target_refuses_symlink_without_emitting(self, store, tmp_path):
+        outside = tmp_path / "outside.md"
+        outside.write_text("must survive", encoding="utf-8")
+        memory_path = store._path_for("memory")
+        memory_path.symlink_to(outside)
+
+        with _capture_memory_persistence() as events:
+            with pytest.raises(OSError, match="symlinked memory file"):
+                MemoryStore.clear_target("memory")
+
+        assert events == []
+        assert memory_path.is_symlink()
+        assert outside.read_text(encoding="utf-8") == "must survive"
+        assert not memory_path.with_name("MEMORY.md.lock").exists()
+
+    def test_clear_absent_targets_is_unobserved_noop(self, store):
+        with _capture_memory_persistence() as events:
+            assert MemoryStore.clear_targets(["memory", "user"]) == []
+
+        assert events == []
+
+    def test_clear_target_refuses_symlinked_memory_directory(
+        self, tmp_path, monkeypatch
+    ):
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        outside_memory = outside / "MEMORY.md"
+        outside_memory.write_text("must survive", encoding="utf-8")
+        profile = tmp_path / "profile"
+        profile.mkdir()
+        memory_link = profile / "memories"
+        memory_link.symlink_to(outside, target_is_directory=True)
+        monkeypatch.setattr("tools.memory_tool.get_memory_dir", lambda: memory_link)
+
+        with _capture_memory_persistence() as events:
+            with pytest.raises(OSError, match="symlinked memory directory"):
+                MemoryStore.clear_target("memory")
+
+        assert events == []
+        assert outside_memory.read_text(encoding="utf-8") == "must survive"
+        assert not (outside / "MEMORY.md.lock").exists()
+
     def test_save_and_load_roundtrip(self, tmp_path, monkeypatch):
         monkeypatch.setattr("tools.memory_tool.get_memory_dir", lambda: tmp_path)
 

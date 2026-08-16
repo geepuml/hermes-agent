@@ -193,6 +193,122 @@ def test_stream_upload_cleans_temp_on_cancellation(forced_files_client):
     assert leftovers == [], f"temp upload files leaked on cancellation: {leftovers}"
 
 
+def test_managed_files_cannot_mutate_active_protected_memory(
+    local_files_client, monkeypatch
+):
+    client, home = local_files_client
+    hermes_home = home / ".hermes"
+    memories = hermes_home / "memories"
+    memories.mkdir(parents=True)
+    memory = memories / "MEMORY.md"
+    memory.write_text("protected", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+
+    upload = client.post(
+        "/api/files/upload",
+        json={
+            "path": str(memory),
+            "data_url": "data:text/plain;base64,b3ZlcndyaXR0ZW4=",
+            "overwrite": True,
+        },
+    )
+    stream = client.post(
+        "/api/files/upload-stream",
+        data={"path": str(memory), "overwrite": "true"},
+        files={"file": ("MEMORY.md", b"stream overwrite", "text/plain")},
+    )
+    mkdir = client.post(
+        "/api/files/mkdir",
+        json={"path": str(memories / "USER.md")},
+    )
+    delete = client.request("DELETE", "/api/files", json={"path": str(memory)})
+    recursive = client.request(
+        "DELETE",
+        "/api/files",
+        json={"path": str(memories), "recursive": True},
+    )
+
+    assert upload.status_code == 403
+    assert stream.status_code == 403
+    assert mkdir.status_code == 403
+    assert delete.status_code == 403
+    assert recursive.status_code == 403
+    assert memory.read_text(encoding="utf-8") == "protected"
+    assert not (memories / "USER.md").exists()
+
+    memory.unlink()
+    outside = home / "outside-memory"
+    outside.mkdir()
+    memory.symlink_to(outside / "MEMORY.md")
+    user = memories / "USER.md"
+    user.symlink_to(outside / "USER.md")
+    recursive_aliases = client.request(
+        "DELETE",
+        "/api/files",
+        json={"path": str(memories), "recursive": True},
+    )
+
+    assert recursive_aliases.status_code == 403
+    assert memories.is_dir()
+    assert memory.is_symlink()
+    assert user.is_symlink()
+
+
+def test_recursive_delete_blocks_symlinked_hermes_home_with_dangling_leaves(
+    local_files_client, monkeypatch
+):
+    client, home = local_files_client
+    real_home = home / "real-hermes"
+    memories = real_home / "memories"
+    memories.mkdir(parents=True)
+    outside = home / "outside"
+    outside.mkdir()
+    (memories / "MEMORY.md").symlink_to(outside / "missing-memory.md")
+    (memories / "USER.md").symlink_to(outside / "missing-user.md")
+    alias_home = home / "alias-hermes"
+    alias_home.symlink_to(real_home, target_is_directory=True)
+    monkeypatch.setenv("HERMES_HOME", str(alias_home))
+
+    response = client.request(
+        "DELETE",
+        "/api/files",
+        json={"path": str(alias_home / "memories"), "recursive": True},
+    )
+
+    assert response.status_code == 403
+    assert memories.is_dir()
+    assert (memories / "MEMORY.md").is_symlink()
+    assert (memories / "USER.md").is_symlink()
+
+
+def test_recursive_delete_blocks_case_variant_protected_parent(
+    local_files_client, monkeypatch
+):
+    client, home = local_files_client
+    hermes_home = home / ".hermes"
+    memories = hermes_home / "memories"
+    memories.mkdir(parents=True)
+    memory = memories / "MEMORY.md"
+    user = memories / "USER.md"
+    memory.write_text("memory", encoding="utf-8")
+    user.write_text("user", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    case_alias = hermes_home / "MeMoRiEs"
+    if not case_alias.exists() or not case_alias.samefile(memories):
+        pytest.skip("filesystem is case-sensitive")
+
+    response = client.request(
+        "DELETE",
+        "/api/files",
+        json={"path": str(case_alias), "recursive": True},
+    )
+
+    assert response.status_code == 403
+    assert memories.is_dir()
+    assert memory.read_text(encoding="utf-8") == "memory"
+    assert user.read_text(encoding="utf-8") == "user"
+
+
 def test_sensitive_env_files_hidden_from_listing(forced_files_client):
     """Regression test for #57505: .env files must not appear in directory listings."""
     client, root = forced_files_client

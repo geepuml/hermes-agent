@@ -240,12 +240,72 @@ class TestMemoryEndpoints:
         (mem / "USER.md").write_text("user")
 
         r = self.client.post("/api/memory/reset", json={"target": "user"})
-        assert r.status_code == 200 and "USER.md" in r.json()["deleted"]
+        assert r.status_code == 200 and "USER.md" in r.json()["cleared"]
+        assert r.json()["deleted"] == r.json()["cleared"]  # compatibility alias
         assert (mem / "MEMORY.md").exists()
 
         assert self.client.post(
             "/api/memory/reset", json={"target": "bogus"}
         ).status_code == 400
+
+    def test_reset_traverses_memory_persistence_seam(self):
+        from hermes_constants import get_hermes_home
+        from tools.memory_tool import _capture_memory_persistence
+
+        mem = get_hermes_home() / "memories"
+        user = mem / "USER.md"
+        user.write_text("user profile", encoding="utf-8")
+
+        with _capture_memory_persistence() as events:
+            response = self.client.post(
+                "/api/memory/reset", json={"target": "user"}
+            )
+
+        assert response.status_code == 200
+        assert [event.target for event in events] == ["user"]
+        assert [event.entry_count for event in events] == [0]
+        assert user.exists()
+        assert user.read_text(encoding="utf-8") == ""
+
+    def test_reset_rejects_dangling_symlink_before_locking(self, tmp_path):
+        from hermes_constants import get_hermes_home
+        from tools.memory_tool import _capture_memory_persistence
+
+        mem = get_hermes_home() / "memories"
+        user = mem / "USER.md"
+        user.symlink_to(tmp_path / "missing-user.md")
+
+        with _capture_memory_persistence() as events:
+            response = self.client.post(
+                "/api/memory/reset", json={"target": "user"}
+            )
+
+        assert response.status_code == 500
+        assert "symlinked memory file" in response.json()["detail"]
+        assert events == []
+        assert user.is_symlink()
+        assert not (mem / "USER.md.lock").exists()
+
+    def test_reset_reports_persistence_runtime_failure(self, monkeypatch):
+        from hermes_constants import get_hermes_home
+        from tools.memory_tool import MemoryStore
+
+        mem = get_hermes_home() / "memories"
+        (mem / "MEMORY.md").write_text("notes", encoding="utf-8")
+        monkeypatch.setattr(
+            MemoryStore,
+            "clear_targets",
+            staticmethod(
+                lambda _targets: (_ for _ in ()).throw(RuntimeError("write failed"))
+            ),
+        )
+
+        response = self.client.post(
+            "/api/memory/reset", json={"target": "memory"}
+        )
+
+        assert response.status_code == 500
+        assert "write failed" in response.json()["detail"]
 
 
 class TestPairingEndpoints:

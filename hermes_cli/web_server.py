@@ -2090,6 +2090,19 @@ def _path_is_under(root: Path, target: Path) -> bool:
     return target == root or root in target.parents
 
 
+def _path_is_under_filesystem(root: Path, target: Path) -> bool:
+    """Compare ancestry using the filesystem's case and alias semantics."""
+    if _path_is_under(root, target):
+        return True
+    for candidate in (target, *target.parents):
+        try:
+            if root.samefile(candidate):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def _path_text(raw_path: str | None) -> str:
     text = str(raw_path or "").strip()
     if "\x00" in text:
@@ -2221,6 +2234,40 @@ def _managed_response_meta(policy: ManagedFilesPolicy) -> Dict[str, Any]:
         "locked_root": locked_root,
         "can_change_path": policy.can_change_path,
     }
+
+
+def _deny_managed_file_mutation(
+    target: Path, *, include_descendants: bool = False
+) -> None:
+    """Apply the generic-write boundary to dashboard file mutations."""
+    from agent.file_safety import build_protected_memory_paths, get_write_denied_error
+
+    error = get_write_denied_error(str(target), verb="Dashboard file mutation")
+    if error is None and include_descendants:
+        protected_paths = []
+        protected = build_protected_memory_paths()
+        if protected is None:
+            error = "Dashboard file mutation denied: protected-memory policy unavailable."
+        else:
+            protected_paths = [Path(path) for path in protected]
+            hermes_home = get_hermes_home()
+            protected_roots = {
+                hermes_home.absolute() / "memories",
+                hermes_home.resolve(strict=False) / "memories",
+            }
+            for protected_root in protected_roots:
+                protected_paths.extend(
+                    [protected_root / "MEMORY.md", protected_root / "USER.md"]
+                )
+        if error is None and any(
+            _path_is_under_filesystem(target, path) for path in protected_paths
+        ):
+            error = (
+                f"Dashboard file mutation denied: '{target}' contains protected memory. "
+                "Use the native memory tool."
+            )
+    if error is not None:
+        raise HTTPException(status_code=403, detail=error)
 
 
 def _managed_file_entry(policy: ManagedFilesPolicy, target: Path) -> Dict[str, Any]:
@@ -2462,6 +2509,7 @@ async def download_managed_file(request: Request, path: str):
 @app.post("/api/files/upload")
 async def upload_managed_file(payload: ManagedFileUpload, request: Request):
     policy, target, display_path = _resolve_managed_path(payload.path, request, for_write=True)
+    _deny_managed_file_mutation(target)
     if target.exists() and target.is_dir():
         raise HTTPException(status_code=409, detail="A directory already exists at that path")
     if target.exists() and not payload.overwrite:
@@ -2502,6 +2550,7 @@ async def upload_managed_file_stream(
     overwrite: bool = Form(True),
 ):
     policy, target, display_path = _resolve_managed_path(path, request, for_write=True)
+    _deny_managed_file_mutation(target)
     if target.exists() and target.is_dir():
         raise HTTPException(status_code=409, detail="A directory already exists at that path")
     if target.exists() and not overwrite:
@@ -2561,6 +2610,7 @@ async def upload_managed_file_stream(
 @app.post("/api/files/mkdir")
 async def create_managed_directory(payload: ManagedDirectoryCreate, request: Request):
     policy, target, display_path = _resolve_managed_path(payload.path, request, for_write=True)
+    _deny_managed_file_mutation(target)
     if target.exists() and not target.is_dir():
         raise HTTPException(status_code=409, detail="A file already exists at that path")
 
@@ -2582,6 +2632,7 @@ async def create_managed_directory(payload: ManagedDirectoryCreate, request: Req
 @app.delete("/api/files")
 async def delete_managed_file(payload: ManagedFileDelete, request: Request):
     policy, target, display_path = _resolve_managed_path(payload.path, request)
+    _deny_managed_file_mutation(target, include_descendants=target.is_dir())
     if policy.locked_root is not None and target == policy.locked_root:
         raise HTTPException(status_code=400, detail="Cannot delete the managed files root")
     if target.parent == target:
@@ -12948,26 +12999,30 @@ async def set_memory_provider(body: MemoryProviderSelect):
 
 @app.post("/api/memory/reset")
 async def reset_memory(body: MemoryReset):
+    from tools.memory_tool import MemoryStore
+
     target = (body.target or "all").strip().lower()
     if target not in {"all", "memory", "user"}:
         raise HTTPException(status_code=400, detail="target must be all, memory, or user")
 
-    mem_dir = get_hermes_home() / "memories"
-    deleted = []
     targets = []
     if target in {"all", "memory"}:
         targets.append("MEMORY.md")
     if target in {"all", "user"}:
         targets.append("USER.md")
-    for fname in targets:
-        path = mem_dir / fname
-        if path.exists():
-            try:
-                path.unlink()
-                deleted.append(fname)
-            except OSError as exc:
-                raise HTTPException(status_code=500, detail=f"Could not delete {fname}: {exc}")
-    return {"ok": True, "deleted": deleted}
+    target_names = ["user" if fname == "USER.md" else "memory" for fname in targets]
+    try:
+        cleared_targets = set(MemoryStore.clear_targets(target_names))
+    except (OSError, RuntimeError) as exc:
+        raise HTTPException(status_code=500, detail=f"Could not clear memory: {exc}")
+    cleared = [
+        fname
+        for fname in targets
+        if ("user" if fname == "USER.md" else "memory") in cleared_targets
+    ]
+    # ``deleted`` is retained as a compatibility alias for older dashboards;
+    # the files now remain as empty stores so the persistence seam observes reset.
+    return {"ok": True, "cleared": cleared, "deleted": cleared}
 
 
 # ---------------------------------------------------------------------------
