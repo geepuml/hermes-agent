@@ -601,5 +601,281 @@ class TestProtectedInstructionFiles:
             A.reset_current_session_key(token)
 
 
+class TestProtectedMemoryFileWrites:
+    """Local generic file operations cannot target active injected memory."""
+
+    @pytest.fixture(autouse=True)
+    def _active_home(self, tmp_path, monkeypatch):
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+        home = tmp_path / "active-profile"
+        (home / "memories").mkdir(parents=True)
+        token = set_hermes_home_override(home)
+        yield home
+        reset_hermes_home_override(token)
+
+    @staticmethod
+    def _write(path, content="replacement"):
+        import json
+        from tools.file_tools import write_file_tool
+
+        return json.loads(write_file_tool(str(path), content, cross_profile=True))
+
+    @staticmethod
+    def _ops(cwd):
+        from tools.environments.local import LocalEnvironment
+        from tools.file_operations import ShellFileOperations
+
+        return ShellFileOperations(LocalEnvironment(cwd=str(cwd)), cwd=str(cwd))
+
+    @pytest.mark.parametrize("name", ["MEMORY.md", "USER.md"])
+    def test_write_file_blocks_exact_active_profile_memory(self, _active_home, name):
+        target = _active_home / "memories" / name
+        target.write_text("original", encoding="utf-8")
+
+        result = self._write(target)
+
+        assert result.get("error") and "protected memory" in result["error"].lower()
+        assert target.read_text(encoding="utf-8") == "original"
+
+    def test_write_file_blocks_symlink_alias_to_active_memory(self, _active_home):
+        target = _active_home / "memories" / "MEMORY.md"
+        target.write_text("original", encoding="utf-8")
+        alias = _active_home / "innocent.txt"
+        alias.symlink_to(target)
+
+        result = self._write(alias)
+
+        assert result.get("error") and "protected memory" in result["error"].lower()
+        assert target.read_text(encoding="utf-8") == "original"
+
+
+    def test_local_backend_delete_is_denied(self, _active_home):
+        target = _active_home / "memories" / "MEMORY.md"
+        target.write_text("original", encoding="utf-8")
+
+        result = self._ops(_active_home).delete_file(str(target))
+
+        assert result.error and "protected memory" in result.error.lower()
+        assert target.read_text(encoding="utf-8") == "original"
+
+    @pytest.mark.parametrize("protected_side", ["source", "destination"])
+    def test_local_backend_move_is_denied(self, _active_home, tmp_path, protected_side):
+        protected = _active_home / "memories" / "USER.md"
+        ordinary = tmp_path / "ordinary.txt"
+        protected.write_text("profile", encoding="utf-8")
+        ordinary.write_text("ordinary", encoding="utf-8")
+        source, destination = (
+            (protected, ordinary) if protected_side == "source"
+            else (ordinary, protected)
+        )
+
+        result = self._ops(_active_home).move_file(str(source), str(destination))
+
+        assert result.error and "protected memory" in result.error.lower()
+        assert protected.read_text(encoding="utf-8") == "profile"
+        assert ordinary.read_text(encoding="utf-8") == "ordinary"
+
+    def test_protected_memory_error_is_not_mislabeled_as_credential(self, _active_home):
+        from agent.file_safety import get_write_denied_error
+
+        target = _active_home / "memories" / "MEMORY.md"
+        error = get_write_denied_error(str(target))
+
+        assert error and "protected memory" in error.lower()
+        assert "credential" not in error.lower()
+
+    @pytest.mark.parametrize(
+        "operation", ["write", "patch", "delete", "move-source", "move-destination"]
+    )
+    def test_relative_backend_paths_are_denied(self, _active_home, tmp_path, operation):
+        target = _active_home / "memories" / "MEMORY.md"
+        target.write_text("original", encoding="utf-8")
+        ordinary = tmp_path / "ordinary.txt"
+        ordinary.write_text("ordinary", encoding="utf-8")
+        ops = self._ops(_active_home)
+        relative = "memories/MEMORY.md"
+
+        if operation == "write":
+            result = ops.write_file(relative, "changed")
+        elif operation == "patch":
+            result = ops.patch_replace(relative, "original", "changed")
+        elif operation == "delete":
+            result = ops.delete_file(relative)
+        elif operation == "move-source":
+            result = ops.move_file(relative, str(ordinary))
+        else:
+            result = ops.move_file(str(ordinary), relative)
+
+        assert result.error and "protected memory" in result.error.lower()
+        assert target.read_text(encoding="utf-8") == "original"
+        assert ordinary.read_text(encoding="utf-8") == "ordinary"
+
+    def test_home_discovery_failure_fails_closed(self, tmp_path, monkeypatch):
+        import hermes_constants
+        from agent.file_safety import get_write_denied_error
+
+        monkeypatch.setattr(
+            hermes_constants,
+            "get_hermes_home",
+            lambda: (_ for _ in ()).throw(RuntimeError("home unavailable")),
+        )
+
+        error = get_write_denied_error(str(tmp_path / "ordinary.txt"))
+
+        assert error and "policy unavailable" in error.lower()
+
+    def test_absent_case_variant_follows_filesystem_case_semantics(self, _active_home):
+        memory_dir = _active_home / "memories"
+        probe = memory_dir / "CaseProbe"
+        probe_variant = memory_dir / "caseprobe"
+        probe.write_text("probe", encoding="utf-8")
+        insensitive = probe_variant.exists() and os.path.samefile(probe, probe_variant)
+        probe.unlink()
+
+        exact = memory_dir / "MEMORY.md"
+        variant = memory_dir / "memory.md"
+        assert not exact.exists() and not variant.exists()
+
+        result = self._write(variant)
+
+        if insensitive:
+            assert result.get("error") and "protected memory" in result["error"].lower()
+            assert not exact.exists() and not variant.exists()
+        else:
+            assert not result.get("error"), result
+            assert variant.read_text(encoding="utf-8") == "new-content"
+            assert not exact.exists()
+
+    def test_case_variant_follows_underlying_filesystem_identity(self, _active_home):
+        exact = _active_home / "memories" / "MEMORY.md"
+        variant = _active_home / "memories" / "memory.md"
+        exact.write_text("original", encoding="utf-8")
+
+        result = self._write(variant)
+
+        if variant.exists() and os.path.samefile(variant, exact):
+            assert result.get("error") and "protected memory" in result["error"].lower()
+            assert exact.read_text(encoding="utf-8") == "original"
+        else:
+            assert not result.get("error"), result
+            assert variant.read_text(encoding="utf-8") == "new-content"
+            assert exact.read_text(encoding="utf-8") == "original"
+
+    def test_unrelated_file_beside_memory_remains_writable(self, _active_home):
+        target = _active_home / "memories" / "notes.md"
+
+        result = self._write(target, "ordinary")
+
+        assert not result.get("error"), result
+        assert target.read_text(encoding="utf-8") == "ordinary"
+
+    def test_cross_profile_opt_out_cannot_bypass_active_memory(self, _active_home):
+        target = _active_home / "memories" / "USER.md"
+        target.write_text("original", encoding="utf-8")
+
+        result = self._write(target)
+
+        assert result.get("error") and "cannot be bypassed" in result["error"].lower()
+        assert target.read_text(encoding="utf-8") == "original"
+
+    def test_case_probe_preserves_ancestor_spelling(self, monkeypatch):
+        import agent.file_safety as safety
+
+        calls = []
+
+        def fake_samefile(left, right):
+            calls.append((left, right))
+            return right == "/CaseSensitiveMount/mEMORYdIR"
+
+        monkeypatch.setattr(safety.os.path, "samefile", fake_samefile)
+
+        assert safety._directory_is_case_insensitive(
+            "/CaseSensitiveMount/MemoryDir"
+        ) is True
+        assert calls == [
+            ("/CaseSensitiveMount/MemoryDir", "/CaseSensitiveMount/mEMORYdIR")
+        ]
+
+    def test_direct_backend_v4a_preflights_all_targets(
+        self, _active_home, tmp_path
+    ):
+        protected = _active_home / "memories" / "MEMORY.md"
+        protected.write_text("memory-old\n", encoding="utf-8")
+        ordinary = tmp_path / "ordinary.txt"
+        ordinary.write_text("ordinary-old\n", encoding="utf-8")
+        payload = (
+            "*** Begin Patch\n"
+            f"*** Update File: {ordinary}\n"
+            "@@\n"
+            "-ordinary-old\n"
+            "+ordinary-new\n"
+            f"*** Update File: {protected}\n"
+            "@@\n"
+            "-memory-old\n"
+            "+memory-new\n"
+            "*** End Patch"
+        )
+
+        result = self._ops(_active_home).patch_v4a(payload)
+
+        assert result.error and "protected memory" in result.error.lower()
+        assert ordinary.read_text(encoding="utf-8") == "ordinary-old\n"
+        assert protected.read_text(encoding="utf-8") == "memory-old\n"
+
+    def test_v4a_resolution_failure_fails_closed(self, monkeypatch):
+        import json
+        import tools.file_tools as ft
+
+        monkeypatch.setattr(
+            ft,
+            "_resolve_path_for_task",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                RuntimeError("resolver unavailable")
+            ),
+        )
+        payload = (
+            "*** Begin Patch\n"
+            "*** Update File: memories/MEMORY.md\n"
+            "@@\n"
+            "-old\n"
+            "+new\n"
+            "*** End Patch"
+        )
+
+        result = json.loads(ft.patch_tool(mode="patch", patch=payload))
+
+        assert result.get("error") and "resolve" in result["error"].lower()
+
+    def test_v4a_one_protected_target_blocks_entire_patch(self, _active_home, tmp_path):
+        import json
+        from tools.file_tools import patch_tool
+
+        protected = _active_home / "memories" / "MEMORY.md"
+        protected.write_text("memory-old\n", encoding="utf-8")
+        ordinary = tmp_path / "ordinary.txt"
+        ordinary.write_text("ordinary-old\n", encoding="utf-8")
+        payload = (
+            "*** Begin Patch\n"
+            f"*** Update File: {ordinary}\n"
+            "@@\n"
+            "-ordinary-old\n"
+            "+ordinary-new\n"
+            f"*** Update File: {protected}\n"
+            "@@\n"
+            "-memory-old\n"
+            "+memory-new\n"
+            "*** End Patch"
+        )
+
+        result = json.loads(patch_tool(
+            mode="patch", patch=payload, cross_profile=True,
+        ))
+
+        assert result.get("error") and "protected memory" in result["error"].lower()
+        assert ordinary.read_text(encoding="utf-8") == "ordinary-old\n"
+        assert protected.read_text(encoding="utf-8") == "memory-old\n"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

@@ -10,7 +10,7 @@ import sys
 import threading
 from pathlib import Path, PurePosixPath
 
-from agent.file_safety import get_read_block_error
+from agent.file_safety import get_read_block_error, get_write_denied_error
 from tools.binary_extensions import has_binary_extension
 from tools.file_operations import (
     ShellFileOperations,
@@ -2148,6 +2148,16 @@ def patch_tool(mode: str = "replace", path: str = None, old_string: str = None,
                     return _err
                 _paths_to_check.append(v4a_path)
     for _p in _paths_to_check:
+        try:
+            _resolved_for_denial = str(_resolve_path_for_task(_p, task_id))
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            return tool_error(
+                f"Patch denied: could not safely resolve target '{_p}' "
+                f"({type(exc).__name__}). No files were modified."
+            )
+        denied = get_write_denied_error(_resolved_for_denial, verb="Patch")
+        if denied:
+            return tool_error(denied)
         sensitive_err = _check_sensitive_path(_p, task_id)
         if sensitive_err:
             return tool_error(sensitive_err)

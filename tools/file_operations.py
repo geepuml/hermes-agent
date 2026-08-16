@@ -978,6 +978,18 @@ class ShellFileOperations(FileOperations):
                         return user_home + suffix
         
         return path
+
+    def _write_denial_path(self, path: str) -> str:
+        """Resolve relative paths against the backend's live working directory."""
+        if path.startswith("~"):
+            # _expand_path can leave tilde paths unchanged when a backend cannot
+            # report HOME (notably mocked/offline backends). Preserve the tilde
+            # so the shared guard can apply its local expanduser fallback.
+            return path
+        if os.path.isabs(path) or re.match(r"^[A-Za-z]:[\\/]", path):
+            return path
+        effective_cwd = getattr(self.env, "cwd", None) or self.cwd
+        return os.path.normpath(os.path.join(effective_cwd, path))
     
     def _escape_shell_arg(self, arg: str) -> str:
         """Escape a string for safe use in shell commands.
@@ -1348,7 +1360,9 @@ class ShellFileOperations(FileOperations):
 
     def _python_delete(self, path: str, recursive: bool) -> WriteResult:
         path = self._expand_path(path)
-        denied = get_write_denied_error(path, verb="Delete")
+        denied = get_write_denied_error(
+            self._write_denial_path(path), verb="Delete"
+        )
         if denied:
             return WriteResult(error=denied)
 
@@ -1395,7 +1409,9 @@ class ShellFileOperations(FileOperations):
         src = self._expand_path(src)
         dst = self._expand_path(dst)
         for p in (src, dst):
-            denied = get_write_denied_error(p, verb="Move")
+            denied = get_write_denied_error(
+                self._write_denial_path(p), verb="Move"
+            )
             if denied:
                 return WriteResult(error=denied)
         result = self._exec(
@@ -1454,7 +1470,7 @@ class ShellFileOperations(FileOperations):
         path = self._expand_path(path)
 
         # Block writes to sensitive paths
-        denied = get_write_denied_error(path)
+        denied = get_write_denied_error(self._write_denial_path(path))
         if denied:
             return WriteResult(error=denied)
 
@@ -1672,7 +1688,7 @@ class ShellFileOperations(FileOperations):
         path = self._expand_path(path)
 
         # Block writes to sensitive paths
-        denied = get_write_denied_error(path)
+        denied = get_write_denied_error(self._write_denial_path(path))
         if denied:
             return PatchResult(error=denied)
 
@@ -1826,6 +1842,21 @@ class ShellFileOperations(FileOperations):
         operations, parse_error = parse_v4a_patch(patch_content)
         if parse_error:
             return PatchResult(error=f"Failed to parse patch: {parse_error}")
+
+        # Preflight every endpoint before applying the first operation. Without
+        # this whole-patch check an ordinary edit earlier in the list can land
+        # before a later protected target is denied, leaving partial state.
+        for operation in operations:
+            paths = [operation.file_path]
+            if operation.new_path:
+                paths.append(operation.new_path)
+            for path in paths:
+                expanded = self._expand_path(path)
+                denied = get_write_denied_error(
+                    self._write_denial_path(expanded), verb="Patch"
+                )
+                if denied:
+                    return PatchResult(error=denied)
         
         # Apply operations
         result = apply_v4a_operations(operations, self)

@@ -61,6 +61,64 @@ def build_write_denied_paths(home: str) -> set[str]:
     }
 
 
+def build_protected_memory_paths() -> Optional[set[str]]:
+    """Return active-profile injected-memory files owned by the memory API.
+
+    Local generic file operations are not an authority for these files. Keep
+    this set separate from credential paths so callers return an accurate
+    remediation message rather than mislabelling memory as a secret store.
+
+    This predicate is defense in depth, not the complete Phase 3 transaction
+    boundary: host-managed container aliases need in-environment canonical
+    resolution, and arbitrary same-user execution remains a declared bypass.
+    """
+    try:
+        from hermes_constants import get_hermes_home
+
+        memory_dir = get_hermes_home() / "memories"
+    except Exception:
+        return None
+    return {
+        os.path.realpath(str(memory_dir / "MEMORY.md")),
+        os.path.realpath(str(memory_dir / "USER.md")),
+    }
+
+
+def _directory_is_case_insensitive(path: str) -> bool:
+    """Detect case-folding without creating probe files."""
+    parent, name = os.path.split(path)
+    alternate = os.path.join(parent, name.swapcase())
+    if alternate == path:
+        return False
+    try:
+        return os.path.samefile(path, alternate)
+    except (FileNotFoundError, OSError, ValueError):
+        return False
+
+
+def _matches_exact_file(resolved: str, candidates: set[str]) -> bool:
+    """Match exact paths, including aliases to an existing protected inode."""
+    if resolved in candidates:
+        return True
+    for candidate in candidates:
+        try:
+            if os.path.samefile(resolved, candidate):
+                return True
+        except (FileNotFoundError, OSError, ValueError):
+            pass
+        resolved_parent, resolved_name = os.path.split(resolved)
+        candidate_parent, candidate_name = os.path.split(candidate)
+        if resolved_name.casefold() != candidate_name.casefold():
+            continue
+        try:
+            same_parent = os.path.samefile(resolved_parent, candidate_parent)
+        except (FileNotFoundError, OSError, ValueError):
+            same_parent = resolved_parent == candidate_parent
+        if same_parent and _directory_is_case_insensitive(candidate_parent):
+            return True
+    return False
+
+
 def build_write_denied_prefixes(home: str) -> list[str]:
     """Return sensitive directory prefixes that must never be written."""
     return [
@@ -99,9 +157,15 @@ def get_safe_write_roots() -> set[str]:
 
 
 def _classify_write_denial(path: str) -> Optional[str]:
-    """Return ``'credential'``, ``'safe_root'``, or ``None`` if writes are allowed."""
+    """Return a denial category, or ``None`` when generic writes are allowed."""
     home = os.path.realpath(os.path.expanduser("~"))
     resolved = os.path.realpath(os.path.expanduser(str(path)))
+
+    protected_memory_paths = build_protected_memory_paths()
+    if protected_memory_paths is None:
+        return "protected_memory_policy_unavailable"
+    if _matches_exact_file(resolved, protected_memory_paths):
+        return "protected_memory"
 
     if resolved in build_write_denied_paths(home):
         return "credential"
@@ -173,6 +237,17 @@ def get_write_denied_error(path: str, *, verb: str = "Write") -> Optional[str]:
         return (
             f"{verb} denied: '{path}' is outside HERMES_WRITE_SAFE_ROOT "
             f"({roots_display}). Unset the variable or add this path's directory prefix."
+        )
+    if denial == "protected_memory":
+        return (
+            f"{verb} denied: '{path}' is protected memory. Use the native memory "
+            "tool; this boundary cannot be bypassed with generic file-operation "
+            "or cross_profile flags."
+        )
+    if denial == "protected_memory_policy_unavailable":
+        return (
+            f"{verb} denied: protected-memory policy unavailable; active profile "
+            "could not be resolved safely. No generic file mutation was attempted."
         )
     return f"{verb} denied: '{path}' is a protected system/credential file."
 
