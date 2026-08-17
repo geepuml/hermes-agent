@@ -7,6 +7,15 @@ from pathlib import Path
 from typing import Optional
 
 
+PROTECTED_MEMORY_RELATIVE_PATHS = (
+    Path("memories/MEMORY.md"),
+    Path("memories/USER.md"),
+    Path("governance/memory-ledger.json"),
+    Path("state/memory-transaction.journal.json"),
+    Path("state/memory-transaction.lock"),
+)
+
+
 def _hermes_home_path() -> Path:
     """Resolve the active HERMES_HOME (profile-aware) without circular imports."""
     try:
@@ -62,7 +71,7 @@ def build_write_denied_paths(home: str) -> set[str]:
 
 
 def build_protected_memory_paths() -> Optional[set[str]]:
-    """Return active-profile injected-memory files owned by the memory API.
+    """Return active-profile memory stores and transaction-owned metadata.
 
     Local generic file operations are not an authority for these files. Keep
     this set separate from credential paths so callers return an accurate
@@ -75,12 +84,12 @@ def build_protected_memory_paths() -> Optional[set[str]]:
     try:
         from hermes_constants import get_hermes_home
 
-        memory_dir = get_hermes_home() / "memories"
+        hermes_home = get_hermes_home()
     except Exception:
         return None
     return {
-        os.path.realpath(str(memory_dir / "MEMORY.md")),
-        os.path.realpath(str(memory_dir / "USER.md")),
+        os.path.realpath(str(hermes_home / relative))
+        for relative in PROTECTED_MEMORY_RELATIVE_PATHS
     }
 
 

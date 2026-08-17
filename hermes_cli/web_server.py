@@ -2240,7 +2240,11 @@ def _deny_managed_file_mutation(
     target: Path, *, include_descendants: bool = False
 ) -> None:
     """Apply the generic-write boundary to dashboard file mutations."""
-    from agent.file_safety import build_protected_memory_paths, get_write_denied_error
+    from agent.file_safety import (
+        PROTECTED_MEMORY_RELATIVE_PATHS,
+        build_protected_memory_paths,
+        get_write_denied_error,
+    )
 
     error = get_write_denied_error(str(target), verb="Dashboard file mutation")
     if error is None and include_descendants:
@@ -2252,12 +2256,13 @@ def _deny_managed_file_mutation(
             protected_paths = [Path(path) for path in protected]
             hermes_home = get_hermes_home()
             protected_roots = {
-                hermes_home.absolute() / "memories",
-                hermes_home.resolve(strict=False) / "memories",
+                hermes_home.absolute(),
+                hermes_home.resolve(strict=False),
             }
             for protected_root in protected_roots:
                 protected_paths.extend(
-                    [protected_root / "MEMORY.md", protected_root / "USER.md"]
+                    protected_root / relative
+                    for relative in PROTECTED_MEMORY_RELATIVE_PATHS
                 )
         if error is None and any(
             _path_is_under_filesystem(target, path) for path in protected_paths

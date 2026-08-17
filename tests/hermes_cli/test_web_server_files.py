@@ -254,6 +254,56 @@ def test_managed_files_cannot_mutate_active_protected_memory(
     assert user.is_symlink()
 
 
+def test_managed_files_cannot_mutate_native_memory_transaction_state(
+    local_files_client, monkeypatch
+):
+    client, home = local_files_client
+    hermes_home = home / ".hermes"
+    ledger = hermes_home / "governance" / "memory-ledger.json"
+    journal = hermes_home / "state" / "memory-transaction.journal.json"
+    lock = hermes_home / "state" / "memory-transaction.lock"
+    for target in (ledger, journal, lock):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("protected", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+
+    upload = client.post(
+        "/api/files/upload",
+        json={
+            "path": str(ledger),
+            "data_url": "data:text/plain;base64,b3ZlcndyaXR0ZW4=",
+            "overwrite": True,
+        },
+    )
+    stream = client.post(
+        "/api/files/upload-stream",
+        data={"path": str(journal), "overwrite": "true"},
+        files={"file": (journal.name, b"stream overwrite", "application/json")},
+    )
+    mkdir = client.post("/api/files/mkdir", json={"path": str(lock)})
+    delete = client.request("DELETE", "/api/files", json={"path": str(lock)})
+    recursive_governance = client.request(
+        "DELETE",
+        "/api/files",
+        json={"path": str(ledger.parent), "recursive": True},
+    )
+    recursive_state = client.request(
+        "DELETE",
+        "/api/files",
+        json={"path": str(journal.parent), "recursive": True},
+    )
+
+    assert upload.status_code == 403
+    assert stream.status_code == 403
+    assert mkdir.status_code == 403
+    assert delete.status_code == 403
+    assert recursive_governance.status_code == 403
+    assert recursive_state.status_code == 403
+    assert ledger.read_text(encoding="utf-8") == "protected"
+    assert journal.read_text(encoding="utf-8") == "protected"
+    assert lock.read_text(encoding="utf-8") == "protected"
+
+
 def test_recursive_delete_blocks_symlinked_hermes_home_with_dangling_leaves(
     local_files_client, monkeypatch
 ):

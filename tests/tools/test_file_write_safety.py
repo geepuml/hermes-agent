@@ -638,6 +638,48 @@ class TestProtectedMemoryFileWrites:
         assert result.get("error") and "protected memory" in result["error"].lower()
         assert target.read_text(encoding="utf-8") == "original"
 
+    @pytest.mark.parametrize(
+        "relative",
+        [
+            "governance/memory-ledger.json",
+            "state/memory-transaction.journal.json",
+            "state/memory-transaction.lock",
+        ],
+    )
+    @pytest.mark.parametrize(
+        "operation", ["write", "patch", "delete", "move-source", "move-destination"]
+    )
+    def test_local_generic_operations_block_native_transaction_state(
+        self, _active_home, tmp_path, relative, operation
+    ):
+        target = _active_home / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        original = (
+            '{"state":"protected"}' if target.suffix == ".json" else "protected"
+        )
+        changed = (
+            '{"state":"changed"}' if target.suffix == ".json" else "changed"
+        )
+        target.write_text(original, encoding="utf-8")
+        ordinary = tmp_path / "ordinary.txt"
+        ordinary.write_text("ordinary", encoding="utf-8")
+        ops = self._ops(_active_home)
+
+        if operation == "write":
+            result = ops.write_file(relative, changed)
+        elif operation == "patch":
+            result = ops.patch_replace(relative, original, changed)
+        elif operation == "delete":
+            result = ops.delete_file(relative)
+        elif operation == "move-source":
+            result = ops.move_file(relative, str(ordinary))
+        else:
+            result = ops.move_file(str(ordinary), relative)
+
+        assert result.error and "protected memory" in result.error.lower()
+        assert target.read_text(encoding="utf-8") == original
+        assert ordinary.read_text(encoding="utf-8") == "ordinary"
+
     def test_write_file_blocks_symlink_alias_to_active_memory(self, _active_home):
         target = _active_home / "memories" / "MEMORY.md"
         target.write_text("original", encoding="utf-8")
@@ -769,6 +811,22 @@ class TestProtectedMemoryFileWrites:
 
         assert not result.get("error"), result
         assert target.read_text(encoding="utf-8") == "ordinary"
+
+    @pytest.mark.parametrize(
+        "relative",
+        ["governance/other.json", "state/other.lock", "state/other.json"],
+    )
+    def test_unrelated_transaction_neighbor_remains_writable(
+        self, _active_home, relative
+    ):
+        target = _active_home / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        content = "{}" if target.suffix == ".json" else "ordinary"
+
+        result = self._write(target, content)
+
+        assert not result.get("error"), result
+        assert target.read_text(encoding="utf-8") == content
 
     def test_cross_profile_opt_out_cannot_bypass_active_memory(self, _active_home):
         target = _active_home / "memories" / "USER.md"
